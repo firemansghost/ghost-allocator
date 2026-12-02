@@ -243,30 +243,57 @@ describe('scheduled publication integrity (engine)', () => {
   });
 
   it('unchanged regime/allocation still produces a new market-session row', async () => {
-    // Prior tip already has same regime/allocations as compute will emit conceptually —
-    // publication is session-driven, not change-driven.
+    const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
+    defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    const { getGhostRegimeToday } = await import('../engine');
+
+    // First publication establishes the computed regime/allocation fingerprint.
+    const first = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+      getGhostRegimeToday(false, false, true)
+    );
+    assert.strictEqual(first.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    assert.strictEqual(first.date, TARGET);
+
+    // Reset tip to prior session while copying the *exact* computed regime/allocations.
     writeFileSync(
       LATEST_PATH,
       JSON.stringify(
         baseRow(PRIOR, {
-          regime: 'GOLDILOCKS',
-          stocks_actual: 0.5,
-          gold_actual: 0.2,
-          btc_actual: 0.05,
-          cash: 0.25,
+          regime: first.regime,
+          risk_regime: first.risk_regime,
+          stocks_actual: first.stocks_actual,
+          gold_actual: first.gold_actual,
+          btc_actual: first.btc_actual,
+          cash: first.cash,
+          stocks_target: first.stocks_target,
+          gold_target: first.gold_target,
+          btc_target: first.btc_target,
         })
       ),
       'utf-8'
     );
-    const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
-    defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
-    const { getGhostRegimeToday } = await import('../engine');
-    const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+    if (existsSync(HISTORY_PATH)) unlinkSync(HISTORY_PATH);
+
+    const priorTip = readLatest()!;
+    assert.strictEqual(priorTip.date, PRIOR);
+    assert.strictEqual(priorTip.regime, first.regime);
+    assert.strictEqual(priorTip.stocks_actual, first.stocks_actual);
+    assert.strictEqual(priorTip.gold_actual, first.gold_actual);
+    assert.strictEqual(priorTip.btc_actual, first.btc_actual);
+    assert.strictEqual(priorTip.cash, first.cash);
+
+    const second = await withFrozenNow(RUN_AFTER_MONDAY, () =>
       getGhostRegimeToday(false, false, true)
     );
-    assert.strictEqual(row.date, TARGET);
-    assert.strictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
-    assert.notStrictEqual(readLatest()!.date, PRIOR);
+    assert.strictEqual(second.date, TARGET);
+    assert.strictEqual(second.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    // Explicit: previous tip and new session row share regime/allocation values.
+    assert.strictEqual(second.regime, priorTip.regime);
+    assert.strictEqual(second.stocks_actual, priorTip.stocks_actual);
+    assert.strictEqual(second.gold_actual, priorTip.gold_actual);
+    assert.strictEqual(second.btc_actual, priorTip.btc_actual);
+    assert.strictEqual(second.cash, priorTip.cash);
+    assert.notStrictEqual(second.date, priorTip.date);
   });
 
   it('equal-close duplicate observation fails closed without writing', async () => {
@@ -409,6 +436,114 @@ describe('scheduled publication integrity (engine)', () => {
     assert.ok(latest);
     assert.strictEqual(latest!.row_build_commit, 'concurrent-writer');
     assert.strictEqual(readHistory().length, 0);
+  });
+
+  it('invalid mandatory observation date alongside valid data fails closed', async () => {
+    let md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
+    md.push({
+      symbol: MARKET_SYMBOLS.SPY,
+      date: new Date(Number.NaN),
+      open: 1,
+      high: 1,
+      low: 1,
+      close: 1,
+      volume: 0,
+      returns: 0,
+    });
+    // Also include a valid later-session bar (must not be treated as the failure mode).
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-06-16T14:30:00.000Z', 130));
+    defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    const beforeLatest = readFileSync(LATEST_PATH);
+    const { getGhostRegimeToday } = await import('../engine');
+    const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+      getGhostRegimeToday(false, false, true)
+    );
+    assert.strictEqual(row.stale, true);
+    assert.strictEqual(row.date, PRIOR);
+    assert.ok(readFileSync(LATEST_PATH).equals(beforeLatest));
+    assert.strictEqual(readHistory().length, 0);
+  });
+
+  it('history containing a newer date than the candidate blocks publication', async () => {
+    writeFileSync(
+      HISTORY_PATH,
+      `${JSON.stringify(baseRow(PRIOR))}\n${JSON.stringify(baseRow('2026-06-16'))}\n`,
+      'utf-8'
+    );
+    const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
+    defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    const beforeLatest = readFileSync(LATEST_PATH);
+    const beforeHistory = readFileSync(HISTORY_PATH);
+    const { getGhostRegimeToday } = await import('../engine');
+    const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+      getGhostRegimeToday(false, false, true)
+    );
+    assert.notStrictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    assert.ok(
+      String(row.serve_metadata?.persist_rejected_reason ?? '').startsWith('history_newer_date:') ||
+        row.serve_metadata?.persisted_snapshot_preserved === true
+    );
+    assert.ok(readFileSync(LATEST_PATH).equals(beforeLatest));
+    assert.ok(readFileSync(HISTORY_PATH).equals(beforeHistory));
+  });
+
+  it('failed initial scheduled latest strict read fails closed without fetch', async () => {
+    writeFileSync(LATEST_PATH, '{broken-tip', 'utf-8');
+    let fetched = false;
+    defaultMarketDataProvider.getHistoricalPrices = (async () => {
+      fetched = true;
+      return [];
+    }) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    const { getGhostRegimeToday } = await import('../engine');
+    await assert.rejects(
+      () => withFrozenNow(RUN_AFTER_MONDAY, () => getGhostRegimeToday(false, false, true)),
+      (err: Error & { diagnostics?: Record<string, unknown> }) => {
+        assert.strictEqual(err.message, 'GHOSTREGIME_NOT_READY');
+        assert.strictEqual(err.diagnostics?.stale_reason, 'STORAGE_LATEST_READ_FAILED');
+        return true;
+      }
+    );
+    assert.strictEqual(fetched, false);
+    assert.strictEqual(readHistory().length, 0);
+  });
+
+  it('failed pre-persist latest strict read blocks publication', async () => {
+    const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
+    defaultMarketDataProvider.getHistoricalPrices = (async () => {
+      // Corrupt tip after initial strict read so pre-persist strict parse fails.
+      writeFileSync(LATEST_PATH, '{not-json', 'utf-8');
+      return md;
+    }) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    const { getGhostRegimeToday } = await import('../engine');
+    const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+      getGhostRegimeToday(false, false, true)
+    );
+    assert.notStrictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    assert.ok(
+      String(row.serve_metadata?.persist_rejected_reason ?? '').startsWith('storage_latest_read_failed:')
+    );
+    assert.strictEqual(readHistory().length, 0);
+    // Tip remains the corrupted bytes — publication did not overwrite with a new snapshot.
+    assert.strictEqual(readFileSync(LATEST_PATH, 'utf-8'), '{not-json');
+  });
+
+  it('successful normal append preserves prior historical rows and matching identities', async () => {
+    writeFileSync(HISTORY_PATH, `${JSON.stringify(baseRow(PRIOR))}\n`, 'utf-8');
+    const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
+    defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    const { getGhostRegimeToday } = await import('../engine');
+    const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+      getGhostRegimeToday(false, false, true)
+    );
+    assert.strictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    const history = readHistory();
+    assert.strictEqual(history.length, 2);
+    assert.strictEqual(history[0].date, PRIOR);
+    assert.strictEqual(history[1].date, TARGET);
+    const latest = readLatest()!;
+    assert.strictEqual(history[1].row_computed_at_utc, latest.row_computed_at_utc);
+    assert.strictEqual(history[1].row_build_commit, latest.row_build_commit);
+    assert.strictEqual(history[1].row_engine_version, latest.row_engine_version);
   });
 
   it('safe same-date recovery without history conflict publishes matching identities', async () => {

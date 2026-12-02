@@ -86,7 +86,11 @@ export function filterMarketDataOnOrBeforeSession(
   sessionDate: string
 ): MarketDataPoint[] {
   const end = targetSessionInclusiveEnd(sessionDate);
-  return marketData.filter((row) => row.date.getTime() <= end.getTime());
+  // Invalid dates are excluded here; callers that authorize compute must validate
+  // mandatory observation dates *before* filtering so malformations fail closed.
+  return marketData.filter(
+    (row) => isValidObservationDate(row.date) && row.date.getTime() <= end.getTime()
+  );
 }
 
 export function isValidRequiredPrice(close: number): boolean {
@@ -279,6 +283,29 @@ export function validateTargetSessionCompleteness(args: {
       candidateAsofDate: null,
       missingSymbols: [],
       reason: 'invalid_target_session',
+    };
+  }
+
+  // Correction J: reject invalid mandatory dates before the inclusive-bound filter
+  // can silently drop them. Valid later-session dates remain valid and are excluded
+  // by the bound afterward — not classified as malformed.
+  const malformedDateSymbols: string[] = [];
+  for (const symbol of mandatory) {
+    for (const row of getDataForSymbol(args.marketData, symbol)) {
+      if (!isValidObservationDate(row.date)) {
+        malformedDateSymbols.push(symbol);
+        break;
+      }
+    }
+  }
+  if (malformedDateSymbols.length > 0) {
+    return {
+      ok: false,
+      targetSessionDate: target,
+      candidateAsofDate: null,
+      missingSymbols: [...new Set(malformedDateSymbols)].sort(),
+      reason: 'invalid_history_observation',
+      detail: malformedDateSymbols.map((s) => `${s}:invalid_date`).join(','),
     };
   }
 

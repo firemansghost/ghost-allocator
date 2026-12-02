@@ -183,6 +183,29 @@ describe('observation boundary', () => {
     assert.strictEqual(r.reason, 'invalid_session_observation');
   });
 
+  it('invalid mandatory date fails closed before bound filter drops it', () => {
+    let md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
+    md.push({
+      symbol: MARKET_SYMBOLS.SPY,
+      date: new Date(Number.NaN),
+      open: 1,
+      high: 1,
+      low: 1,
+      close: 110,
+      volume: 0,
+    });
+    // Valid later-session observation must remain excludable, not the failure reason.
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-02T14:30:00.000Z', 120));
+    const r = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: '2026-11-28',
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, 'invalid_history_observation');
+    assert.ok(r.detail?.includes('invalid_date'));
+  });
+
   it('duplicate historical session keys cannot satisfy window sufficiency', () => {
     let md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
     // Duplicate an interior history key (not the target) for SPY.

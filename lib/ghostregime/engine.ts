@@ -34,7 +34,7 @@ import {
 import { computeAllVamsStates, computeVamsScore } from './vams';
 import { computeAllocations } from './allocations';
 import { detectFlipWatch, priorUniqueTradingRegime } from './flipWatch';
-import { getStorageAdapter } from './persistence';
+import { getStorageAdapter, scheduledHistoryBlocksPersist } from './persistence';
 import {
   getDataForSymbol,
   calculateTR,
@@ -430,7 +430,26 @@ export async function getGhostRegimeToday(
 
   // Try to read from storage first
   const storage = getStorageAdapter();
-  const latest = await storage.readLatest();
+  // Scheduled publication uses strict tip reads (missing ≠ read failure).
+  // Public / force / debug keep permissive readLatest to avoid contract churn.
+  let latest: GhostRegimeRow | null;
+  if (scheduledRefresh && !includeDebug && !force) {
+    const tip = await storage.readLatestStrict();
+    if (tip.status === 'error') {
+      const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+        diagnostics?: Record<string, unknown>;
+      };
+      notReadyError.diagnostics = {
+        stale_reason: 'STORAGE_LATEST_READ_FAILED',
+        storage_read_reason: tip.reason,
+        asof_date_attempted: null,
+      };
+      throw notReadyError;
+    }
+    latest = tip.status === 'ok' ? tip.row : null;
+  } else {
+    latest = await storage.readLatest();
+  }
 
   // R2: ordinary public read is persisted-state only — never a refresh trigger
   if (!includeDebug && !force && !scheduledRefresh) {
@@ -899,7 +918,51 @@ export async function getGhostRegimeToday(
     // Prior unique persisted trading snapshot (not blindly latest.regime).
     // History lookup is compute-path only — ordinary public GET never reaches here.
     const asofDateStr = formatISO(asofDate, { representation: 'date' });
-    const history = await storage.readHistory();
+    let history: GhostRegimeRow[];
+    if (scheduledRefresh && !includeDebug && !force) {
+      const histRead = await storage.readHistoryStrict();
+      if (histRead.status === 'error') {
+        if (latest) {
+          return attachServeMetadata(
+            {
+              ...latest,
+              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              stale: true,
+              stale_reason: 'STORAGE_HISTORY_READ_FAILED',
+              data_source: 'persisted',
+              engine_version: MODEL_VERSION,
+              build_commit:
+                process.env.VERCEL_GIT_COMMIT_SHA ||
+                process.env.NEXT_PUBLIC_BUILD_COMMIT ||
+                'unknown',
+              stale_detail: histRead.reason,
+            },
+            {
+              runDateUtc,
+              force: false,
+              scheduled: true,
+              refresh_outcome: 'scheduled_stale_carry_forward',
+              persisted_snapshot_preserved: true,
+              stale_reason: 'STORAGE_HISTORY_READ_FAILED',
+              providerDiagnostics,
+              latest_eligible_session: scheduledTargetSession,
+            }
+          );
+        }
+        const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+          diagnostics?: Record<string, unknown>;
+        };
+        notReadyError.diagnostics = {
+          stale_reason: 'STORAGE_HISTORY_READ_FAILED',
+          storage_read_reason: histRead.reason,
+          asof_date_attempted: scheduledTargetSession,
+        };
+        throw notReadyError;
+      }
+      history = histRead.status === 'ok' ? histRead.rows : [];
+    } else {
+      history = await storage.readHistory();
+    }
     const historyForFlip = latest != null ? [...history, latest] : history;
     const previousRegime = priorUniqueTradingRegime(historyForFlip, asofDateStr);
 
@@ -1003,35 +1066,42 @@ export async function getGhostRegimeToday(
       const { data_source, force_enabled, debug_enabled, build_commit, engine_version, ...persistableRow } = row;
 
       // Scheduled: fresh tip reread + history consistency immediately before persistence.
-      // Final reread reduces race risk but is not an atomic concurrency guarantee.
+      // Final reread reduces race risk but is not an atomic / transactional concurrency guarantee.
       if (scheduledRefresh && scheduledTargetSession) {
-        const freshLatest = await storage.readLatest();
-        const initialIdentity = persistedSnapshotIdentity(latest);
-        const freshIdentity = persistedSnapshotIdentity(freshLatest);
-        if (initialIdentity !== freshIdentity) {
-          persistRejectedReason = 'concurrent_latest_identity_changed';
-        } else if (persistableRow.date !== scheduledTargetSession) {
-          persistRejectedReason = `target_session_mismatch:${persistableRow.date}!=${scheduledTargetSession}`;
-        } else if (freshLatest?.date && freshLatest.date > scheduledTargetSession) {
-          persistRejectedReason = `asof_regression:${freshLatest.date}>${scheduledTargetSession}`;
-        } else if (
-          freshLatest?.date === scheduledTargetSession &&
-          !scheduledAllowSameDateRecovery &&
-          freshLatest.stale !== true &&
-          !isPersistedRowSchemaOutdated(freshLatest)
-        ) {
-          persistRejectedReason = 'duplicate_valid_target_session';
+        const freshTip = await storage.readLatestStrict();
+        if (freshTip.status === 'error') {
+          persistRejectedReason = `storage_latest_read_failed:${freshTip.reason}`;
         } else {
-          const historyNow = await storage.readHistory();
-          const sameDateEngine = historyNow.filter(
-            (h) =>
-              h.date === persistableRow.date &&
-              h.row_engine_version === persistableRow.row_engine_version
-          );
-          if (sameDateEngine.length > 0 || wouldSkipHistoryAppend(historyNow, persistableRow)) {
-            // Adapters skip append while writeLatest would still replace tip → identity divergence.
-            persistRejectedReason =
-              'history_same_date_engine_exists_recovery_requires_operator_authorization';
+          const freshLatest = freshTip.status === 'ok' ? freshTip.row : null;
+          const initialIdentity = persistedSnapshotIdentity(latest);
+          const freshIdentity = persistedSnapshotIdentity(freshLatest);
+          if (initialIdentity !== freshIdentity) {
+            persistRejectedReason = 'concurrent_latest_identity_changed';
+          } else if (persistableRow.date !== scheduledTargetSession) {
+            persistRejectedReason = `target_session_mismatch:${persistableRow.date}!=${scheduledTargetSession}`;
+          } else if (freshLatest?.date && freshLatest.date > scheduledTargetSession) {
+            persistRejectedReason = `asof_regression:${freshLatest.date}>${scheduledTargetSession}`;
+          } else if (
+            freshLatest?.date === scheduledTargetSession &&
+            !scheduledAllowSameDateRecovery &&
+            freshLatest.stale !== true &&
+            !isPersistedRowSchemaOutdated(freshLatest)
+          ) {
+            persistRejectedReason = 'duplicate_valid_target_session';
+          } else {
+            const histNow = await storage.readHistoryStrict();
+            if (histNow.status === 'error') {
+              persistRejectedReason = `storage_history_read_failed:${histNow.reason}`;
+            } else {
+              const historyNow = histNow.status === 'ok' ? histNow.rows : [];
+              const historyBlock = scheduledHistoryBlocksPersist(historyNow, persistableRow);
+              if (historyBlock) {
+                persistRejectedReason = historyBlock;
+              } else if (wouldSkipHistoryAppend(historyNow, persistableRow)) {
+                persistRejectedReason =
+                  'history_same_date_engine_exists_recovery_requires_operator_authorization';
+              }
+            }
           }
         }
       }
