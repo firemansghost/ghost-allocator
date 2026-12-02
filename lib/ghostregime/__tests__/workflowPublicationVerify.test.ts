@@ -149,8 +149,8 @@ function refreshOk(overrides: Record<string, unknown> = {}) {
     stale: false,
     row_engine_version: 'ghostregime-v1.0.4',
     engine_version: 'ghostregime-v1.0.4',
-    row_build_commit: 'abc123persist',
-    build_commit: 'serving999',
+    row_build_commit: 'abc123def4567890abc123def4567890abc123de',
+    build_commit: 'fedcba9876543210fedcba9876543210fedcba98',
     row_computed_at_utc: '2026-12-02T15:06:42Z',
     data_source: 'computed',
     serve_metadata: {
@@ -169,13 +169,14 @@ function todayOk(overrides: Record<string, unknown> = {}) {
     stale: false,
     row_engine_version: 'ghostregime-v1.0.4',
     engine_version: 'ghostregime-v1.0.4',
-    row_build_commit: 'abc123persist',
-    build_commit: 'serving999',
+    row_build_commit: 'abc123def4567890abc123def4567890abc123de',
+    build_commit: 'fedcba9876543210fedcba9876543210fedcba98',
     row_computed_at_utc: '2026-12-02T15:06:42Z',
     data_source: 'persisted',
     serve_metadata: {
       refresh_attempt: 'read',
       refresh_outcome: 'served_persisted_snapshot',
+      persisted_snapshot_preserved: true,
     },
     ...overrides,
   };
@@ -197,12 +198,12 @@ function healthOk(overrides: Record<string, unknown> = {}) {
     ok: true,
     status: 'OK',
     engine_version: 'ghostregime-v1.0.4',
-    build_commit: 'serving999',
+    build_commit: 'fedcba9876543210fedcba9876543210fedcba98',
     latest: {
       date: latestDate,
       stale: false,
       row_engine_version: 'ghostregime-v1.0.4',
-      row_build_commit: 'abc123persist',
+      row_build_commit: 'abc123def4567890abc123def4567890abc123de',
       row_computed_at_utc: '2026-12-02T15:06:42Z',
       ...latestOverrides,
     },
@@ -302,7 +303,7 @@ function fakeClock(start = 1_000_000) {
 const expectedIdentity: SnapshotIdentity = {
   date: '2026-12-01',
   engineVersion: 'ghostregime-v1.0.4',
-  buildCommit: 'abc123persist',
+  buildCommit: 'abc123def4567890abc123def4567890abc123de',
   computedAt: '2026-12-02T15:06:42Z',
 };
 
@@ -330,14 +331,14 @@ describe('workflowPublicationVerify', () => {
     const oldToday = todayOk({
       date: '2026-11-06',
       row_computed_at_utc: '2026-11-09T03:32:00Z',
-      row_build_commit: 'oldpersist',
+      row_build_commit: '1111111111111111111111111111111111111111',
     });
     const oldHealth = healthOk({
       status: 'WARN',
       latest: {
         date: '2026-11-06',
         row_computed_at_utc: '2026-11-09T03:32:00Z',
-        row_build_commit: 'oldpersist',
+        row_build_commit: '1111111111111111111111111111111111111111',
       },
       freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
     });
@@ -365,7 +366,7 @@ describe('workflowPublicationVerify', () => {
           jsonResponse(
             todayOk({
               date: '2026-11-06',
-              row_build_commit: 'oldpersist',
+              row_build_commit: '1111111111111111111111111111111111111111',
               row_computed_at_utc: '2026-11-09T03:32:00Z',
             })
           ),
@@ -377,7 +378,7 @@ describe('workflowPublicationVerify', () => {
               status: 'WARN',
               latest: {
                 date: '2026-11-06',
-                row_build_commit: 'oldpersist',
+                row_build_commit: '1111111111111111111111111111111111111111',
                 row_computed_at_utc: '2026-11-09T03:32:00Z',
               },
               freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
@@ -407,7 +408,7 @@ describe('workflowPublicationVerify', () => {
         {
           date: '2026-11-06',
           engineVersion: 'ghostregime-v1.0.4',
-          buildCommit: 'oldpersist',
+          buildCommit: '1111111111111111111111111111111111111111',
           computedAt: '2026-11-09T03:32:00Z',
         }
       ),
@@ -422,7 +423,7 @@ describe('workflowPublicationVerify', () => {
             status: 'WARN',
             latest: {
               date: '2026-11-06',
-              row_build_commit: 'oldpersist',
+              row_build_commit: '1111111111111111111111111111111111111111',
               row_computed_at_utc: '2026-11-09T03:32:00Z',
             },
             freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
@@ -449,7 +450,7 @@ describe('workflowPublicationVerify', () => {
       today: [
         jsonResponse(
           todayOk({
-            row_build_commit: 'differentcommit',
+            row_build_commit: '2222222222222222222222222222222222222222',
             row_computed_at_utc: '2026-12-02T10:00:00Z',
           })
         ),
@@ -458,7 +459,7 @@ describe('workflowPublicationVerify', () => {
         jsonResponse(
           healthOk({
             latest: {
-              row_build_commit: 'differentcommit',
+              row_build_commit: '2222222222222222222222222222222222222222',
               row_computed_at_utc: '2026-12-02T10:00:00Z',
             },
           })
@@ -546,7 +547,7 @@ describe('workflowPublicationVerify', () => {
       date: '2026-12-01',
       stale: false,
       row_engine_version: 'ghostregime-v1.0.4',
-      row_build_commit: 'abc',
+      row_build_commit: 'abc123def4567890abc123def4567890abc123de',
       row_computed_at_utc: '2026-12-02T15:06:42Z',
       serve_metadata: { refresh_attempt: 'scheduled' },
     });
@@ -610,7 +611,7 @@ describe('workflowPublicationVerify', () => {
         jsonResponse(
           todayOk({
             date: '2026-11-06',
-            row_build_commit: 'oldpersist',
+            row_build_commit: '1111111111111111111111111111111111111111',
             row_computed_at_utc: '2026-11-09T03:32:00Z',
           })
         ),
@@ -622,7 +623,7 @@ describe('workflowPublicationVerify', () => {
             status: 'WARN',
             latest: {
               date: '2026-11-06',
-              row_build_commit: 'oldpersist',
+              row_build_commit: '1111111111111111111111111111111111111111',
               row_computed_at_utc: '2026-11-09T03:32:00Z',
             },
             freshness: { latest_date: '2026-11-06', age_days: 6, max_age_days: 4, is_fresh: false },
@@ -672,53 +673,226 @@ describe('workflowPublicationVerify', () => {
   it('strict persisted-row identity ignores serving build_commit fallback', () => {
     const today = extractTodayIdentity(
       todayOk({
-        row_build_commit: 'persistAAA',
-        build_commit: 'servingBBB',
+        row_build_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        build_commit: 'cccccccccccccccccccccccccccccccccccccccc',
       })
     );
     assert.equal(today.ok, true);
     if (today.ok) {
-      assert.equal(today.identity.buildCommit, 'persistAAA');
-      assert.equal(today.servingBuildCommit, 'servingBBB');
+      assert.equal(today.identity.buildCommit, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      assert.equal(today.servingBuildCommit, 'cccccccccccccccccccccccccccccccccccccccc');
     }
 
     const missingRowCommit = extractTodayIdentity(
       todayOk({
         row_build_commit: '',
-        build_commit: 'servingBBB',
+        build_commit: 'cccccccccccccccccccccccccccccccccccccccc',
       })
     );
     assert.equal(missingRowCommit.ok, false);
 
     const health = extractHealthIdentity(
       healthOk({
-        build_commit: 'servingNEWER',
-        latest: { row_build_commit: 'persistAAA' },
+        build_commit: 'dddddddddddddddddddddddddddddddddddddddd',
+        latest: { row_build_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
       })
     );
     assert.equal(health.ok, true);
     if (health.ok) {
-      assert.equal(health.identity.buildCommit, 'persistAAA');
-      assert.equal(health.servingBuildCommit, 'servingNEWER');
+      assert.equal(health.identity.buildCommit, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      assert.equal(health.servingBuildCommit, 'dddddddddddddddddddddddddddddddddddddddd');
     }
 
     assert.equal(
       compareIdentities(expectedIdentity, {
         ...expectedIdentity,
-        buildCommit: 'zzz',
+        buildCommit: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
       }),
       'unexpected_newer_or_conflict'
     );
   });
 
-  it('valid persisted row served by newer runtime still matches row identity', async () => {
+  it('A. matching identity without persisted-read metadata cannot pass', async () => {
+    const missingMeta = extractTodayIdentity(
+      todayOk({
+        data_source: 'computed',
+      })
+    );
+    assert.equal(missingMeta.ok, false);
+
+    const missingPreserved = extractTodayIdentity({
+      ...todayOk(),
+      serve_metadata: {
+        refresh_attempt: 'read',
+        refresh_outcome: 'served_persisted_snapshot',
+      },
+    });
+    assert.equal(missingPreserved.ok, false);
+
     const script = scriptedFetch({
-      today: [jsonResponse(todayOk({ build_commit: 'brand-new-serving' }))],
-      health: [jsonResponse(healthOk({ build_commit: 'brand-new-serving' }))],
+      today: [
+        jsonResponse(
+          todayOk({
+            data_source: 'computed',
+            serve_metadata: {
+              refresh_attempt: 'scheduled',
+              refresh_outcome: 'scheduled_recomputed_and_persisted',
+              persisted_snapshot_preserved: false,
+            },
+          })
+        ),
+      ],
+      health: [jsonResponse(healthOk())],
     });
     const clock = fakeClock();
     const outcome = await verifyPublication({
-      refreshData: refreshOk({ build_commit: 'brand-new-serving' }),
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 120_000,
+      intervalMs: 5_000,
+      deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
+    });
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.classification, OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE);
+  });
+
+  it('B. malformed provenance/outcome markers stay out of diagnostics', () => {
+    const badToday = extractTodayIdentity(
+      todayOk({
+        row_engine_version: 'SYNTHETIC_SECRET_ENGINE',
+        row_build_commit: 'SYNTHETIC_SECRET_COMMIT',
+        row_computed_at_utc: 'SYNTHETIC_SECRET_TIME',
+      })
+    );
+    assert.equal(badToday.ok, false);
+    if (!badToday.ok) {
+      assert.doesNotMatch(badToday.reason, /SYNTHETIC_SECRET_/);
+    }
+
+    const badExpected = extractExpectedIdentity(
+      refreshOk({
+        serve_metadata: {
+          refresh_attempt: 'scheduled',
+          refresh_outcome: 'SYNTHETIC_SECRET_OUTCOME',
+        },
+      })
+    );
+    assert.equal(badExpected.ok, false);
+    if (!badExpected.ok) {
+      assert.doesNotMatch(badExpected.reason, /SYNTHETIC_SECRET_/);
+    }
+
+    const diag = toAllowlistedDiagnostic(
+      {
+        ok: false,
+        classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
+        reason: 'safe reason',
+        attempts: 1,
+        elapsedMs: 1,
+        expectedDate: '2026-12-01',
+        observedTodayDate: null,
+        observedHealthDate: null,
+        freshnessStatus: null,
+        expected: null,
+      },
+      {
+        refreshOutcome: 'SYNTHETIC_SECRET_OUTCOME',
+        marketstackUsed: 'SYNTHETIC_SECRET_FLAG',
+        providerRoutingSummary: 'leak SYNTHETIC_SECRET_PROVIDER',
+      }
+    );
+    assert.equal(diag.refreshOutcome, 'unrecognized');
+    assert.equal(diag.marketstackUsed, 'unknown');
+    assert.equal(diag.providerRoutingSummary, 'unavailable');
+    assert.doesNotMatch(JSON.stringify(diag), /SYNTHETIC_SECRET_/);
+  });
+
+  it('C. successful newer identity fails even when peer endpoint is retryable', async () => {
+    const newerToday = todayOk({
+      date: '2026-12-02',
+      row_build_commit: 'ffffffffffffffffffffffffffffffffffffffff',
+      row_computed_at_utc: '2026-12-03T15:06:42Z',
+    });
+    const clock = fakeClock();
+
+    const fetchTodayOkHealthRetry: (url: string, init?: RequestInit) => Promise<Response> = async (
+      url
+    ) => {
+      if (/today/.test(url)) return jsonResponse(newerToday);
+      throw new Error('transient health network failure');
+    };
+    const outcome1 = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 120_000,
+      intervalMs: 5_000,
+      deps: { fetchImpl: fetchTodayOkHealthRetry, sleep: clock.sleep, now: clock.now },
+    });
+    assert.equal(outcome1.ok, false);
+    assert.equal(outcome1.classification, OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED);
+    assert.equal(outcome1.attempts, 1);
+    assert.match(outcome1.reason, /\/today/);
+
+    const newerHealth = healthOk({
+      latest: {
+        date: '2026-12-02',
+        row_build_commit: 'ffffffffffffffffffffffffffffffffffffffff',
+        row_computed_at_utc: '2026-12-03T15:06:42Z',
+      },
+      freshness: { latest_date: '2026-12-02', age_days: 0, max_age_days: 4, is_fresh: true },
+    });
+    const fetchHealthOkTodayRetry: (url: string, init?: RequestInit) => Promise<Response> = async (
+      url
+    ) => {
+      if (/health/.test(url)) return jsonResponse(newerHealth);
+      throw new Error('transient today network failure');
+    };
+    const clock2 = fakeClock();
+    const outcome2 = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 120_000,
+      intervalMs: 5_000,
+      deps: { fetchImpl: fetchHealthOkTodayRetry, sleep: clock2.sleep, now: clock2.now },
+    });
+    assert.equal(outcome2.ok, false);
+    assert.equal(outcome2.classification, OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED);
+    assert.equal(outcome2.attempts, 1);
+    assert.match(outcome2.reason, /\/health/);
+  });
+
+  it('C. matching/older observation with peer retryable failure retries then converges', async () => {
+    let healthCalls = 0;
+    const fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = async (url) => {
+      if (/today/.test(url)) return jsonResponse(todayOk());
+      healthCalls += 1;
+      if (healthCalls === 1) throw new Error('transient health network failure');
+      return jsonResponse(healthOk());
+    };
+    const clock = fakeClock();
+    const outcome = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 120_000,
+      intervalMs: 5_000,
+      deps: { fetchImpl, sleep: clock.sleep, now: clock.now },
+    });
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.attempts, 2);
+  });
+
+  it('valid persisted row served by newer runtime still matches row identity', async () => {
+    const script = scriptedFetch({
+      today: [jsonResponse(todayOk({ build_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }))],
+      health: [jsonResponse(healthOk({ build_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }))],
+    });
+    const clock = fakeClock();
+    const outcome = await verifyPublication({
+      refreshData: refreshOk({ build_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }),
       todayUrl: 'https://example.test/api/ghostregime/today',
       healthUrl: 'https://example.test/api/ghostregime/health',
       maxMs: 120_000,
@@ -834,7 +1008,7 @@ describe('workflowPublicationVerify', () => {
           jsonResponse(
             todayOk({
               date: '2026-11-06',
-              row_build_commit: 'oldpersist',
+              row_build_commit: '1111111111111111111111111111111111111111',
               row_computed_at_utc: '2026-11-09T03:32:00Z',
             })
           ),
@@ -846,7 +1020,7 @@ describe('workflowPublicationVerify', () => {
               status: 'WARN',
               latest: {
                 date: '2026-11-06',
-                row_build_commit: 'oldpersist',
+                row_build_commit: '1111111111111111111111111111111111111111',
                 row_computed_at_utc: '2026-11-09T03:32:00Z',
               },
               freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },

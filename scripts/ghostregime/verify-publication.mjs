@@ -58,7 +58,13 @@ export const SUPPORTED_REFRESH_COMBINATIONS = Object.freeze({
 });
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ENGINE_VERSION_RE = /^ghostregime-v\d+\.\d+\.\d+$/;
+const GIT_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+const COMPUTED_AT_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const RECOGNIZED_HEALTH_STATUS = new Set(['OK', 'WARN']);
+const PUBLIC_READ_ATTEMPT = 'read';
+const PUBLIC_READ_OUTCOME = 'served_persisted_snapshot';
 
 /**
  * @param {unknown} value
@@ -92,6 +98,59 @@ export function isIsoCalendarDate(value) {
     dt.getUTCMonth() === m - 1 &&
     dt.getUTCDate() === d
   );
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isEngineVersion(value) {
+  const s = asNonEmptyString(value);
+  return Boolean(s && ENGINE_VERSION_RE.test(s));
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isGitCommit(value) {
+  const s = asNonEmptyString(value);
+  return Boolean(s && GIT_COMMIT_RE.test(s));
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isComputedAtUtc(value) {
+  const s = asNonEmptyString(value);
+  if (!s || !COMPUTED_AT_RE.test(s)) return false;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms);
+}
+
+/**
+ * Validate persisted-row provenance formats without echoing raw values.
+ * @param {{ engineVersion: unknown, buildCommit: unknown, computedAt: unknown }} fields
+ * @param {string} label
+ * @returns {{ ok: true, engineVersion: string, buildCommit: string, computedAt: string } | { ok: false, reason: string }}
+ */
+export function validateProvenanceFields(fields, label) {
+  if (!isEngineVersion(fields.engineVersion)) {
+    return { ok: false, reason: `${label} invalid row_engine_version format` };
+  }
+  if (!isGitCommit(fields.buildCommit)) {
+    return { ok: false, reason: `${label} invalid row_build_commit format` };
+  }
+  if (!isComputedAtUtc(fields.computedAt)) {
+    return { ok: false, reason: `${label} invalid row_computed_at_utc format` };
+  }
+  return {
+    ok: true,
+    engineVersion: /** @type {string} */ (fields.engineVersion),
+    buildCommit: /** @type {string} */ (fields.buildCommit),
+    computedAt: /** @type {string} */ (fields.computedAt),
+  };
 }
 
 /**
@@ -176,7 +235,7 @@ export function extractExpectedIdentity(refreshData) {
     return {
       ok: false,
       classification: OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE,
-      reason: `Unsupported refresh combination (attempt=${refreshAttempt}, outcome=${refreshOutcome})`,
+      reason: 'Unsupported refresh_attempt/refresh_outcome combination',
     };
   }
 
@@ -189,15 +248,19 @@ export function extractExpectedIdentity(refreshData) {
     };
   }
 
-  const engineVersion = asNonEmptyString(refreshData.row_engine_version);
-  const buildCommit = asNonEmptyString(refreshData.row_build_commit);
-  const computedAt = asNonEmptyString(refreshData.row_computed_at_utc);
-  if (!engineVersion || !buildCommit || !computedAt) {
+  const provenance = validateProvenanceFields(
+    {
+      engineVersion: refreshData.row_engine_version,
+      buildCommit: refreshData.row_build_commit,
+      computedAt: refreshData.row_computed_at_utc,
+    },
+    'Refresh response'
+  );
+  if (!provenance.ok) {
     return {
       ok: false,
       classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
-      reason:
-        'Refresh response missing required persisted-row provenance (row_engine_version, row_build_commit, row_computed_at_utc)',
+      reason: provenance.reason,
     };
   }
 
@@ -205,9 +268,9 @@ export function extractExpectedIdentity(refreshData) {
     ok: true,
     identity: {
       date,
-      engineVersion,
-      buildCommit,
-      computedAt,
+      engineVersion: provenance.engineVersion,
+      buildCommit: provenance.buildCommit,
+      computedAt: provenance.computedAt,
     },
     refreshOutcome,
     refreshAttempt,
@@ -234,6 +297,7 @@ export function successClassificationForRefreshOutcome(refreshOutcome) {
 
 /**
  * Extract persisted-row identity from public /today.
+ * Requires persisted-read semantics from the live public contract.
  * Does not fall back to serving-runtime build_commit/engine_version.
  * @param {unknown} todayData
  */
@@ -242,12 +306,44 @@ export function extractTodayIdentity(todayData) {
     return { ok: false, reason: '/today response is not a JSON object' };
   }
   if ('error' in todayData) {
-    return { ok: false, reason: `/today error: ${String(todayData.error)}` };
+    return { ok: false, reason: '/today error response' };
   }
   if (todayData.stale === true) {
     return {
       ok: false,
-      reason: `/today computation-stale=true (${asNonEmptyString(todayData.stale_reason) || 'no reason'})`,
+      reason: '/today computation-stale=true',
+    };
+  }
+
+  if (asNonEmptyString(todayData.data_source) !== 'persisted') {
+    return {
+      ok: false,
+      reason: '/today missing or unsupported persisted-read data_source',
+    };
+  }
+
+  const serveMetadata = isPlainObject(todayData.serve_metadata)
+    ? todayData.serve_metadata
+    : null;
+  if (!serveMetadata) {
+    return { ok: false, reason: '/today missing serve_metadata for persisted-read contract' };
+  }
+  if (asNonEmptyString(serveMetadata.refresh_attempt) !== PUBLIC_READ_ATTEMPT) {
+    return {
+      ok: false,
+      reason: '/today serve_metadata.refresh_attempt must be read for public verification',
+    };
+  }
+  if (asNonEmptyString(serveMetadata.refresh_outcome) !== PUBLIC_READ_OUTCOME) {
+    return {
+      ok: false,
+      reason: '/today serve_metadata.refresh_outcome must be served_persisted_snapshot',
+    };
+  }
+  if (serveMetadata.persisted_snapshot_preserved !== true) {
+    return {
+      ok: false,
+      reason: '/today serve_metadata.persisted_snapshot_preserved must be true',
     };
   }
 
@@ -256,22 +352,32 @@ export function extractTodayIdentity(todayData) {
     return { ok: false, reason: '/today missing valid ISO calendar date' };
   }
 
-  const engineVersion = asNonEmptyString(todayData.row_engine_version);
-  const buildCommit = asNonEmptyString(todayData.row_build_commit);
-  const computedAt = asNonEmptyString(todayData.row_computed_at_utc);
-  if (!engineVersion || !buildCommit || !computedAt) {
-    return {
-      ok: false,
-      reason:
-        '/today missing required persisted-row provenance (row_engine_version, row_build_commit, row_computed_at_utc)',
-    };
+  const provenance = validateProvenanceFields(
+    {
+      engineVersion: todayData.row_engine_version,
+      buildCommit: todayData.row_build_commit,
+      computedAt: todayData.row_computed_at_utc,
+    },
+    '/today'
+  );
+  if (!provenance.ok) {
+    return { ok: false, reason: provenance.reason };
   }
 
   return {
     ok: true,
-    identity: { date, engineVersion, buildCommit, computedAt },
-    servingBuildCommit: asNonEmptyString(todayData.build_commit),
-    servingEngineVersion: asNonEmptyString(todayData.engine_version),
+    identity: {
+      date,
+      engineVersion: provenance.engineVersion,
+      buildCommit: provenance.buildCommit,
+      computedAt: provenance.computedAt,
+    },
+    servingBuildCommit: isGitCommit(todayData.build_commit)
+      ? /** @type {string} */ (todayData.build_commit)
+      : null,
+    servingEngineVersion: isEngineVersion(todayData.engine_version)
+      ? /** @type {string} */ (todayData.engine_version)
+      : null,
   };
 }
 
@@ -330,32 +436,37 @@ export function extractHealthIdentity(healthData) {
   if (latest.stale === true) {
     return {
       ok: false,
-      reason: `/health.latest computation-stale=true (${asNonEmptyString(latest.stale_reason) || 'no reason'})`,
+      reason: '/health.latest computation-stale=true',
     };
   }
 
-  const engineVersion = asNonEmptyString(latest.row_engine_version);
-  const buildCommit = asNonEmptyString(latest.row_build_commit);
-  const computedAt = asNonEmptyString(latest.row_computed_at_utc);
-  if (!engineVersion || !buildCommit || !computedAt) {
-    return {
-      ok: false,
-      reason:
-        '/health.latest missing required persisted-row provenance (row_engine_version, row_build_commit, row_computed_at_utc)',
-    };
+  const provenance = validateProvenanceFields(
+    {
+      engineVersion: latest.row_engine_version,
+      buildCommit: latest.row_build_commit,
+      computedAt: latest.row_computed_at_utc,
+    },
+    '/health.latest'
+  );
+  if (!provenance.ok) {
+    return { ok: false, reason: provenance.reason };
   }
 
   return {
     ok: true,
     identity: {
       date: latestDate,
-      engineVersion,
-      buildCommit,
-      computedAt,
+      engineVersion: provenance.engineVersion,
+      buildCommit: provenance.buildCommit,
+      computedAt: provenance.computedAt,
     },
     freshnessStatus: status,
-    servingBuildCommit: asNonEmptyString(healthData.build_commit),
-    servingEngineVersion: asNonEmptyString(healthData.engine_version),
+    servingBuildCommit: isGitCommit(healthData.build_commit)
+      ? /** @type {string} */ (healthData.build_commit)
+      : null,
+    servingEngineVersion: isEngineVersion(healthData.engine_version)
+      ? /** @type {string} */ (healthData.engine_version)
+      : null,
   };
 }
 
@@ -442,27 +553,69 @@ export function redactSecrets(text) {
  * @param {object} [extra]
  */
 export function toAllowlistedDiagnostic(outcome, extra = {}) {
-  return {
-    ok: outcome.ok,
-    classification: outcome.classification,
-    reason: redactSecrets(outcome.reason),
-    attempts: outcome.attempts,
-    elapsedMs: outcome.elapsedMs,
-    expectedDate: outcome.expectedDate,
-    observedTodayDate: outcome.observedTodayDate,
-    observedHealthDate: outcome.observedHealthDate,
-    freshnessStatus: outcome.freshnessStatus,
-    expected: outcome.expected
+  const expected =
+    outcome.expected &&
+    isIsoCalendarDate(outcome.expected.date) &&
+    isEngineVersion(outcome.expected.engineVersion) &&
+    isGitCommit(outcome.expected.buildCommit) &&
+    isComputedAtUtc(outcome.expected.computedAt)
       ? {
           date: outcome.expected.date,
           engineVersion: outcome.expected.engineVersion,
           buildCommit: outcome.expected.buildCommit,
           computedAt: outcome.expected.computedAt,
         }
+      : null;
+
+  const refreshOutcomeRaw = asNonEmptyString(extra.refreshOutcome);
+  const refreshOutcome =
+    refreshOutcomeRaw &&
+    (SUPPORTED_REFRESH_COMBINATIONS.scheduled.includes(refreshOutcomeRaw) ||
+      SUPPORTED_REFRESH_COMBINATIONS.force.includes(refreshOutcomeRaw) ||
+      refreshOutcomeRaw === PUBLIC_READ_OUTCOME)
+      ? refreshOutcomeRaw
+      : refreshOutcomeRaw
+        ? 'unrecognized'
+        : null;
+
+  const marketstackUsedRaw = extra.marketstackUsed;
+  const marketstackUsed =
+    marketstackUsedRaw === 'yes' ||
+    marketstackUsedRaw === 'no' ||
+    marketstackUsedRaw === 'n/a (no fetch)' ||
+    marketstackUsedRaw === 'unknown'
+      ? marketstackUsedRaw
+      : marketstackUsedRaw == null
+        ? null
+        : 'unknown';
+
+  return {
+    ok: outcome.ok,
+    classification: outcome.classification,
+    reason: redactSecrets(outcome.reason),
+    attempts: outcome.attempts,
+    elapsedMs: outcome.elapsedMs,
+    expectedDate: isIsoCalendarDate(outcome.expectedDate) ? outcome.expectedDate : null,
+    observedTodayDate: isIsoCalendarDate(outcome.observedTodayDate)
+      ? outcome.observedTodayDate
       : null,
-    refreshOutcome: extra.refreshOutcome ?? null,
-    providerRoutingSummary: extra.providerRoutingSummary ?? null,
-    marketstackUsed: extra.marketstackUsed ?? null,
+    observedHealthDate: isIsoCalendarDate(outcome.observedHealthDate)
+      ? outcome.observedHealthDate
+      : null,
+    freshnessStatus:
+      outcome.freshnessStatus && RECOGNIZED_HEALTH_STATUS.has(outcome.freshnessStatus)
+        ? outcome.freshnessStatus
+        : null,
+    expected,
+    refreshOutcome,
+    providerRoutingSummary:
+      typeof extra.providerRoutingSummary === 'string' &&
+      !/SYNTHETIC_SECRET_/i.test(extra.providerRoutingSummary)
+        ? redactSecrets(extra.providerRoutingSummary)
+        : extra.providerRoutingSummary == null
+          ? null
+          : 'unavailable',
+    marketstackUsed,
   };
 }
 
@@ -615,48 +768,41 @@ export async function verifyPublication(options) {
       });
     }
 
-    if (!todayResult.ok) {
-      if (todayResult.retryable) {
-        lastReason = todayResult.reason;
-      } else {
-        return baseFailure({
-          classification: todayResult.classification,
-          reason: todayResult.reason,
-          attempts,
-          started,
-          now,
-          expected,
-          observedTodayDate,
-          observedHealthDate,
-          freshnessStatus,
-        });
-      }
-    } else if (!healthResult.ok) {
-      if (healthResult.retryable) {
-        lastReason = healthResult.reason;
-        const todayIdentityEarly = extractTodayIdentity(todayResult.data);
-        if (todayIdentityEarly.ok) {
-          observedTodayDate = todayIdentityEarly.identity.date;
-        }
-      } else {
-        const todayIdentityEarly = extractTodayIdentity(todayResult.data);
-        if (todayIdentityEarly.ok) {
-          observedTodayDate = todayIdentityEarly.identity.date;
-        }
-        return baseFailure({
-          classification: healthResult.classification,
-          reason: healthResult.reason,
-          attempts,
-          started,
-          now,
-          expected,
-          observedTodayDate,
-          observedHealthDate,
-          freshnessStatus,
-        });
-      }
-    } else {
-      const todayIdentity = extractTodayIdentity(todayResult.data);
+    // Non-retryable transport failures fail closed immediately.
+    if (!todayResult.ok && !todayResult.retryable) {
+      return baseFailure({
+        classification: todayResult.classification,
+        reason: todayResult.reason,
+        attempts,
+        started,
+        now,
+        expected,
+        observedTodayDate,
+        observedHealthDate,
+        freshnessStatus,
+      });
+    }
+    if (!healthResult.ok && !healthResult.retryable) {
+      return baseFailure({
+        classification: healthResult.classification,
+        reason: healthResult.reason,
+        attempts,
+        started,
+        now,
+        expected,
+        observedTodayDate,
+        observedHealthDate,
+        freshnessStatus,
+      });
+    }
+
+    /** @type {{ ok: true, identity: SnapshotIdentity } | { ok: false, reason: string } | null} */
+    let todayIdentity = null;
+    /** @type {{ ok: true, identity: SnapshotIdentity, freshnessStatus: string | null } | { ok: false, reason: string } | null} */
+    let healthIdentity = null;
+
+    if (todayResult.ok) {
+      todayIdentity = extractTodayIdentity(todayResult.data);
       if (!todayIdentity.ok) {
         return baseFailure({
           classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
@@ -671,8 +817,24 @@ export async function verifyPublication(options) {
         });
       }
       observedTodayDate = todayIdentity.identity.date;
+      const todayCmp = compareIdentities(expected, todayIdentity.identity);
+      if (todayCmp === 'unexpected_newer_or_conflict') {
+        return baseFailure({
+          classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+          reason: 'Unexpected public /today snapshot identity versus expected persisted row',
+          attempts,
+          started,
+          now,
+          expected,
+          observedTodayDate,
+          observedHealthDate,
+          freshnessStatus,
+        });
+      }
+    }
 
-      const healthIdentity = extractHealthIdentity(healthResult.data);
+    if (healthResult.ok) {
+      healthIdentity = extractHealthIdentity(healthResult.data);
       if (!healthIdentity.ok) {
         return baseFailure({
           classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
@@ -688,7 +850,23 @@ export async function verifyPublication(options) {
       }
       observedHealthDate = healthIdentity.identity.date;
       freshnessStatus = healthIdentity.freshnessStatus;
+      const healthCmp = compareIdentities(expected, healthIdentity.identity);
+      if (healthCmp === 'unexpected_newer_or_conflict') {
+        return baseFailure({
+          classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+          reason: 'Unexpected public /health snapshot identity versus expected persisted row',
+          attempts,
+          started,
+          now,
+          expected,
+          observedTodayDate,
+          observedHealthDate,
+          freshnessStatus,
+        });
+      }
+    }
 
+    if (todayResult.ok && healthResult.ok && todayIdentity?.ok && healthIdentity?.ok) {
       const attemptClass = classifyObservation(
         expected,
         todayIdentity.identity,
@@ -728,7 +906,7 @@ export async function verifyPublication(options) {
       } else {
         return baseFailure({
           classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
-          reason: `Unexpected public snapshot identity (today=${formatIdentity(todayIdentity.identity)}; health=${formatIdentity(healthIdentity.identity)}; expected=${formatIdentity(expected)})`,
+          reason: 'Unexpected public snapshot identity versus expected persisted row',
           attempts,
           started,
           now,
@@ -738,6 +916,23 @@ export async function verifyPublication(options) {
           freshnessStatus,
         });
       }
+    } else {
+      // One or both endpoints retryable / unavailable: keep retrying within deadline.
+      // Any successfully retrieved endpoint was already identity-checked above.
+      const parts = [];
+      if (!todayResult.ok) parts.push(todayResult.reason);
+      if (!healthResult.ok) parts.push(healthResult.reason);
+      if (todayIdentity?.ok) {
+        parts.push(
+          `today=${observedTodayDate} (${compareIdentities(expected, todayIdentity.identity)})`
+        );
+      }
+      if (healthIdentity?.ok) {
+        parts.push(
+          `health=${observedHealthDate} (${compareIdentities(expected, healthIdentity.identity)})`
+        );
+      }
+      lastReason = parts.join('; ') || 'Transient endpoint availability lag';
     }
 
     const remaining = deadline - now();
@@ -807,13 +1002,6 @@ function timeoutFailure(args) {
     observedHealthDate: args.observedHealthDate,
     freshnessStatus: args.freshnessStatus,
   });
-}
-
-/**
- * @param {SnapshotIdentity} identity
- */
-function formatIdentity(identity) {
-  return `date=${identity.date}; engine=${identity.engineVersion}; commit=${identity.buildCommit}; computedAt=${identity.computedAt}`;
 }
 
 /**
@@ -1025,7 +1213,16 @@ export async function main(argv = process.argv.slice(2), runtime = {}) {
     providerRoutingSummary = 'No market fetch this run';
   } else if (routing && typeof routing.marketstack_used === 'boolean') {
     marketstackUsed = routing.marketstack_used ? 'yes' : 'no';
-    providerRoutingSummary = `marketstack=${routing.marketstack_used ? 'yes' : 'no'}; yahoo_etf=${routing.yahoo_etf_fallback_used ? 'yes' : 'no'}`;
+    const yahoo =
+      typeof routing.yahoo_etf_fallback_used === 'boolean'
+        ? routing.yahoo_etf_fallback_used
+          ? 'yes'
+          : 'no'
+        : 'unknown';
+    providerRoutingSummary = `marketstack=${marketstackUsed}; yahoo_etf=${yahoo}`;
+  } else if (routing) {
+    marketstackUsed = 'unknown';
+    providerRoutingSummary = 'unavailable';
   }
 
   const diagnostic = toAllowlistedDiagnostic(outcome, {
