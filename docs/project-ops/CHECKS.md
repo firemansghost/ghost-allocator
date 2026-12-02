@@ -126,7 +126,8 @@ Run after changing `lib/ghostregime/allocations.ts`, gold targets in `config.ts`
 ### 9) GitHub Actions sanity (manual)
 - ghostregime-daily workflow YAML validates
 - Workflow does not fail on pushes
-- Workflow skips cleanly if seed file or secrets missing
+- Workflow fails closed with `required_configuration_missing` if seed file or cron secret missing
+- Workflow publication verification polls public `/today` and `/health` (≤120s) after a successful refresh claim
 
 ---
 

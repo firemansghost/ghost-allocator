@@ -26,12 +26,36 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
 - **Cron**: `30 3 * * 1-5` (Monday–Friday)
 - **Workflow**: `.github/workflows/ghostregime-daily.yml`
 - **Actions**:
-  1. Guard: skip if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset
+  1. Guard: **fail** the run if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset (`required_configuration_missing` — not a healthy skip)
   2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves fresh persisted snapshot without market fetch when preflight passes; recomputes only when stale/missing/outdated
-  3. Check health endpoint
-  4. (Optional) Send Slack notification on failure
+  3. **Bounded public publication verification** — poll `/api/ghostregime/today` and `/api/ghostregime/health` under a hard overall deadline of **120 seconds** (requests + body reads + sleeps included; abortable fetches). Require both endpoints to match the expected **persisted-row** identity (`date`, `row_engine_version`, `row_build_commit`, `row_computed_at_utc`). Serving-runtime `build_commit`/`engine_version` are not substitutes for row provenance. Does **not** retry the authenticated refresh.
+  4. (Optional) Send Slack notification on failure, including verification and configuration failures (allowlisted diagnostics; best-effort redaction of known secret patterns — not a guarantee for arbitrary secrets)
 
-**Scheduled refresh outcomes (M4):** Success includes `serve_metadata.refresh_outcome` of `scheduled_served_persisted_no_fetch` (no recompute) or `scheduled_recomputed_and_persisted`. Fresh snapshot served without fetch is **success**, not a skipped job.
+**Scheduled refresh outcomes (M4):** Only supported attempt/outcome combinations may verify successfully: scheduled `scheduled_served_persisted_no_fetch` / `scheduled_recomputed_and_persisted` / `computed_and_persisted`, and manual force `computed_and_persisted`. Unsupported, missing, stale, error, or unpersisted outcomes fail closed.
+
+**Publication verification classification matrix (endpoint observations vs expected):**
+| Observation | Behavior |
+|---|---|
+| Both endpoints match expected persisted identity | Success |
+| Both show older snapshots | Retry until deadline |
+| One expected / one older | Retry until deadline |
+| Different older dates | Retry until deadline |
+| Either unexpected newer date | Immediate failure |
+| Same date with conflicting required row provenance | Immediate failure |
+| Invalid/malformed/non-2xx / health contract failure | Fail closed |
+| Unresolved older-row lag at deadline | `persist_claimed_verification_failed` |
+
+**Workflow verification classifications (GR2-1B.1):**
+| Classification | Meaning |
+|---|---|
+| `recomputed_persisted_and_verified` | Recompute/persist claimed and public endpoints converged on that snapshot |
+| `existing_snapshot_served_and_verified` | Legitimate no-fetch path; public endpoints still match the intended existing snapshot |
+| `refresh_or_persistence_failure` | Refresh returned error/stale/unsupported/unpersisted outcome |
+| `persist_claimed_verification_failed` | Refresh claimed success but public reads timed out, conflicted, or never converged |
+| `required_configuration_missing` | Seed or cron secret missing — failed run (`scripts/ghostregime/check-workflow-config.mjs`) |
+| `invalid_or_unexpected_response` | Malformed / unusable refresh or public response |
+
+Helpers: `scripts/ghostregime/verify-publication.mjs`, `scripts/ghostregime/check-workflow-config.mjs` (deterministic tests in `lib/ghostregime/__tests__/workflowPublicationVerify.test.ts`).
 
 **Manual operator refresh** still uses `?force=1` (see [Marketstack operator refresh](./MARKETSTACK_OPERATOR_REFRESH.md)).
 
@@ -179,8 +203,11 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/health
 3. **Stale data (MISSING_CORE_SERIES, INSUFFICIENT_HISTORY, etc.)**
    - Check provider status (AlphaVantage, CBOE VIX, Stooq). See “Workflow Fails with Stale Data” and “Missing Core Symbols” below.
 
-4. **Workflow skipped**
-   - Seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset in GitHub Actions. Fix guard conditions and re-run.
+4. **Workflow failed: `required_configuration_missing`**
+   - Seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset in GitHub Actions. This is an actionable failed run (not a quiet skip). Fix guard conditions and re-run.
+
+5. **Workflow failed: `persist_claimed_verification_failed`**
+   - Refresh reported a successful persist/serve outcome, but public `/today` and `/health` did not converge on that snapshot identity within 120 seconds (or disagreed / returned unexpected identity). Do **not** treat overall refresh HTTP success alone as proof of verified publication. Inspect step summary verification fields and public endpoints; do not blindly force-refresh.
 
 ## Troubleshooting
 
@@ -228,9 +255,11 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/health
 - Market data providers unavailable
 
 **Action**:
-- If weekend/holiday: Normal, no action needed
-- If weekday: Check workflow logs for failures
+- If weekend/holiday: Normal **only when** publication verification still matched the intended snapshot identity
+- If weekday: Check workflow logs for failures / `persist_claimed_verification_failed`
 - If persistent: Check provider status and Vercel deployment
+
+Publication verification is separate from freshness WARN. A WARN age with a matching verified snapshot can be legitimate; a successful refresh followed by public reads that never show the claimed date is a verification failure.
 
 ### Missing Core Symbols
 

@@ -1,5 +1,18 @@
 ﻿# STATUS
 
+## Current State (GhostRegime — 2026-12-02 GR2-1B.1 workflow verification hardening)
+**ACTIVE CHECKPOINT (GhostRegime operational)**
+
+GR2-1A operational recovery is **accepted (GO)**. GhostRegime Daily Refresh is **active** under engine `ghostregime-v1.0.4`. Recovery run `46910523758` persisted market date **2026-12-01** (`scheduled_recomputed_and_persisted`); public tip reconciled to DEFLATION / RISK OFF / 15 / 0 / 2.5 / 82.5 cash. Marketstack unused.
+
+**GR2-1B.1 (this workstream):** harden workflow outcome integrity with bounded read-after-write verification of public `/today` and `/health` (≤120s), fail closed on missing seed/cron secret, and distinguish verification classifications. No model/math/instrument/provider/schedule changes. No production refresh/dispatch in this PR.
+
+Deferred (not this PR): four-calendar-day preflight vs session processing, Mon–Fri UTC vs US equity sessions, schema truthiness on `infl_total_score_pre_tiebreak`, serve-time freshness contract, historical backfill, Marketstack env cleanup, provider routing, independent heartbeat.
+
+Last updated: 2026-12-02
+
+---
+
 ## Current State (Project ops — 2026-09-08 Vercel verification semantics)
 **ACTIVE CHECKPOINT (non-model)**
 

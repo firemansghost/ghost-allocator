@@ -32,7 +32,7 @@ So: seed covers “up to cutover”; after cutover, runtime persistence is used.
 | `GET /api/ghostregime/history` | `503` with `error: "GHOSTREGIME_NOT_SEEDED"` |
 | `GET /api/ghostregime/health` | May return `503 NOT_READY` if there is no persisted latest row (e.g. no successful force refresh yet). Health does not itself check the seed file; today/explain/history do. |
 
-The daily workflow (`.github/workflows/ghostregime-daily.yml`) skips the refresh and health steps if the seed file is missing or empty.
+The daily workflow (`.github/workflows/ghostregime-daily.yml`) **fails** with `required_configuration_missing` if the seed file is missing or empty (or if `GHOSTREGIME_CRON_SECRET` is unset). That is an actionable failed run, not a healthy skip.
 
 ## Validation (What the App Checks)
 
