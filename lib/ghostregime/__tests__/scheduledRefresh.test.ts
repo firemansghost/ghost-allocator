@@ -1,5 +1,5 @@
 /**
- * Scheduled refresh preflight (health-aligned freshness, max_age_days = 4)
+ * Scheduled refresh preflight — session-aware eligibility (not four-day age gate)
  */
 
 import { describe, it } from 'node:test';
@@ -51,7 +51,7 @@ function baseRow(overrides: Partial<GhostRegimeRow> = {}): GhostRegimeRow {
 }
 
 describe('GHOSTREGIME_HEALTH_MAX_AGE_DAYS', () => {
-  it('matches health endpoint max_age_days', () => {
+  it('matches health endpoint max_age_days (diagnostic only)', () => {
     assert.strictEqual(GHOSTREGIME_HEALTH_MAX_AGE_DAYS, 4);
   });
 });
@@ -75,44 +75,106 @@ describe('isPersistedRowSchemaOutdated', () => {
     const row = baseRow({ infl_total_score_pre_tiebreak: undefined });
     assert.strictEqual(isPersistedRowSchemaOutdated(row), true);
   });
+
+  it('accepts finite zero score (valid-zero schema correction)', () => {
+    const row = baseRow({ infl_total_score_pre_tiebreak: 0 });
+    assert.strictEqual(isPersistedRowSchemaOutdated(row), false);
+  });
+
+  it('rejects non-finite score', () => {
+    const row = baseRow({ infl_total_score_pre_tiebreak: Number.NaN });
+    assert.strictEqual(isPersistedRowSchemaOutdated(row), true);
+  });
 });
 
 describe('evaluateScheduledRefreshPreflight', () => {
-  const mondayCron = new Date('2026-06-15T03:30:00.000Z');
+  // Sun 23:30 EDT — resolves eligible session to Friday 2026-06-12
+  const fridayEveningCron = new Date('2026-06-15T03:30:00.000Z');
+  // Tue 03:30 UTC after Monday session finalized — eligible = 2026-06-15 (Mon is holiday? Jun 15 2026 is Monday)
+  // 2026-06-15 is Monday. Cron Tue Jun 16 03:30 UTC finalizes Monday Jun 15.
+  const afterMondaySession = new Date('2026-06-16T03:30:00.000Z');
 
-  it('skips fetch when Friday snapshot is fresh on Monday (age 3 <= 4)', () => {
+  it('skips fetch when persisted row matches eligible Friday session', () => {
     const latest = baseRow({ date: '2026-06-12', stale: undefined });
-    const r = evaluateScheduledRefreshPreflight(latest, mondayCron);
+    const r = evaluateScheduledRefreshPreflight(latest, fridayEveningCron);
     assert.strictEqual(r.shouldSkipFetch, true);
-    assert.strictEqual(r.ageDays, 3);
+    assert.strictEqual(r.sessionStatus, 'session_current');
+    assert.strictEqual(r.eligibleSessionDate, '2026-06-12');
     assert.strictEqual(r.denyReason, undefined);
   });
 
+  it('triggers calculation when a new eligible weekday session is behind', () => {
+    const latest = baseRow({ date: '2026-06-12' });
+    const r = evaluateScheduledRefreshPreflight(latest, afterMondaySession);
+    assert.strictEqual(r.shouldSkipFetch, false);
+    assert.strictEqual(r.sessionStatus, 'session_behind');
+    assert.strictEqual(r.eligibleSessionDate, '2026-06-15');
+    assert.ok(r.denyReason === 'session_behind' || r.denyReason === 'snapshot_too_old');
+  });
+
+  it('does not use four-day age alone to skip a behind session', () => {
+    // Age 3 would have skipped under the old policy; session_behind must still compute.
+    const latest = baseRow({ date: '2026-06-12' });
+    const r = evaluateScheduledRefreshPreflight(latest, afterMondaySession);
+    assert.strictEqual(r.ageDays, 4);
+    assert.strictEqual(isSnapshotFreshByHealthStandard(r.ageDays!), true);
+    assert.strictEqual(r.shouldSkipFetch, false);
+  });
+
   it('denies when latest missing', () => {
-    const r = evaluateScheduledRefreshPreflight(null, mondayCron);
+    const r = evaluateScheduledRefreshPreflight(null, fridayEveningCron);
     assert.strictEqual(r.shouldSkipFetch, false);
     assert.strictEqual(r.denyReason, 'missing_latest');
   });
 
   it('denies when latest stale', () => {
-    const r = evaluateScheduledRefreshPreflight(baseRow({ stale: true }), mondayCron);
+    const r = evaluateScheduledRefreshPreflight(baseRow({ date: '2026-06-12', stale: true }), fridayEveningCron);
     assert.strictEqual(r.shouldSkipFetch, false);
     assert.strictEqual(r.denyReason, 'latest_stale');
   });
 
   it('denies when schema outdated', () => {
     const r = evaluateScheduledRefreshPreflight(
-      baseRow({ row_engine_version: undefined as unknown as string }),
-      mondayCron
+      baseRow({ date: '2026-06-12', row_engine_version: undefined as unknown as string }),
+      fridayEveningCron
     );
     assert.strictEqual(r.shouldSkipFetch, false);
     assert.strictEqual(r.denyReason, 'schema_outdated');
   });
 
-  it('denies when snapshot too old (age > 4)', () => {
-    const r = evaluateScheduledRefreshPreflight(baseRow({ date: '2026-06-09' }), mondayCron);
-    assert.strictEqual(r.shouldSkipFetch, false);
-    assert.strictEqual(r.denyReason, 'snapshot_too_old');
-    assert.strictEqual(r.ageDays, 6);
+  it('fail-closes future-dated persisted row without fetch', () => {
+    const r = evaluateScheduledRefreshPreflight(baseRow({ date: '2026-06-16' }), fridayEveningCron);
+    assert.strictEqual(r.shouldSkipFetch, true);
+    assert.strictEqual(r.failClosedWithoutFetch, true);
+    assert.strictEqual(r.denyReason, 'future_dated_persisted');
+    assert.strictEqual(r.sessionStatus, 'future_dated');
+  });
+
+  it('weekend: no unnecessary fetch when Friday tip is current', () => {
+    const saturday = new Date('2026-06-13T18:00:00.000Z');
+    const r = evaluateScheduledRefreshPreflight(baseRow({ date: '2026-06-12' }), saturday);
+    assert.strictEqual(r.shouldSkipFetch, true);
+    assert.strictEqual(r.sessionStatus, 'session_current');
+  });
+
+  it('holiday: Thanksgiving week skips when Wednesday tip matches eligible', () => {
+    // 2026-11-26 Thanksgiving; Fri Nov 27 early close. Sat Nov 28 03:30 UTC → Fri Nov 27 eligible.
+    const afterThanksgivingFriday = new Date('2026-11-28T03:30:00.000Z');
+    const r = evaluateScheduledRefreshPreflight(
+      baseRow({ date: '2026-11-27' }),
+      afterThanksgivingFriday
+    );
+    assert.strictEqual(r.eligibleSessionDate, '2026-11-27');
+    assert.strictEqual(r.shouldSkipFetch, true);
+    assert.strictEqual(r.sessionStatus, 'session_current');
+  });
+
+  it('unsupported calendar fail-closes without fetch', () => {
+    const far = new Date('2030-06-15T03:30:00.000Z');
+    const r = evaluateScheduledRefreshPreflight(baseRow({ date: '2026-06-12' }), far);
+    assert.strictEqual(r.shouldSkipFetch, true);
+    assert.strictEqual(r.failClosedWithoutFetch, true);
+    assert.strictEqual(r.denyReason, 'calendar_unsupported');
+    assert.strictEqual(r.sessionStatus, 'calendar_unavailable');
   });
 });

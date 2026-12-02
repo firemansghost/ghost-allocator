@@ -140,7 +140,7 @@ describe('getGhostRegimeToday scheduled mode', () => {
     if (!existsSync(GHOSTREGIME_DIR)) {
       mkdirSync(GHOSTREGIME_DIR, { recursive: true });
     }
-    // Friday snapshot — fresh for Monday cron under max_age_days=4
+    // Friday snapshot — session-current for Sunday/Mon-slot cron resolving eligible=Fri
     writeFileSync(LATEST_PATH, JSON.stringify(baseRow('2026-06-12')), 'utf-8');
   });
 
@@ -204,6 +204,62 @@ describe('getGhostRegimeToday scheduled mode', () => {
       assert.strictEqual(row.serve_metadata?.refresh_attempt, 'scheduled');
       assert.strictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_served_persisted_no_fetch');
       assert.strictEqual(row.date, '2026-06-12');
+      assert.strictEqual(row.serve_metadata?.session_status, 'session_current');
+      assert.strictEqual(row.serve_metadata?.latest_eligible_session, '2026-06-12');
+    } finally {
+      global.Date = RealDate;
+    }
+  });
+
+  it('ordinary public GET never triggers market fetch', async () => {
+    fetchCalled = false;
+    defaultMarketDataProvider.getHistoricalPrices = (async () => {
+      fetchCalled = true;
+      throw new Error('public GET must not fetch');
+    }) as typeof defaultMarketDataProvider.getHistoricalPrices;
+
+    const { getGhostRegimeToday } = await import('../engine');
+    const row = await getGhostRegimeToday(false, false, false);
+    assert.strictEqual(fetchCalled, false);
+    assert.strictEqual(row.serve_metadata?.refresh_outcome, 'served_persisted_snapshot');
+    assert.strictEqual(row.serve_metadata?.refresh_attempt, 'read');
+  });
+
+  it('session-behind scheduled refresh attempts market fetch', async () => {
+    fetchCalled = false;
+    let scheduledFetchCalled = false;
+    defaultMarketDataProvider.getHistoricalPrices = (async () => {
+      scheduledFetchCalled = true;
+      return [];
+    }) as typeof defaultMarketDataProvider.getHistoricalPrices;
+
+    const { getGhostRegimeToday } = await import('../engine');
+    const runDate = new Date('2026-06-16T03:30:00.000Z'); // Mon session eligible; tip is Fri
+    const RealDate = Date;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (global as any).Date = class extends RealDate {
+      constructor(...args: ConstructorParameters<typeof RealDate>) {
+        if (args.length === 0) {
+          super(runDate.getTime());
+        } else {
+          super(...args);
+        }
+      }
+      static now() {
+        return runDate.getTime();
+      }
+    };
+
+    try {
+      const row = await getGhostRegimeToday(false, false, true);
+      assert.strictEqual(scheduledFetchCalled, true);
+      // Empty market data → preserve LKG with stale carry-forward (failed target-session processing)
+      assert.strictEqual(row.stale, true);
+      assert.strictEqual(row.date, '2026-06-12');
+      assert.ok(
+        row.serve_metadata?.refresh_outcome === 'scheduled_stale_carry_forward' ||
+          row.serve_metadata?.refresh_outcome === 'market_data_unavailable_carry_forward'
+      );
     } finally {
       global.Date = RealDate;
     }

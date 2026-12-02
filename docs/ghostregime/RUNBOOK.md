@@ -22,12 +22,13 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
 
 ### Automatic Execution
 
-**Schedule**: Every weekday at **3:30 AM UTC** (after US market close).
-- **Cron**: `30 3 * * 1-5` (Monday–Friday)
+**Schedule**: **03:30 UTC Tuesday–Saturday** (America/Chicago Mon–Fri evening after US equity close, including Friday’s session).
+- **Cron**: `30 3 * * 2-6` (Tue–Sat UTC ≈ Mon–Fri 21:30 CST / 22:30 CDT)
 - **Workflow**: `.github/workflows/ghostregime-daily.yml`
+- **Session policy**: Eligibility is the latest **completed** US core equity session (XNYS calendar: weekends/holidays excluded, early closes recognized) after provider finalization (official close + 180 minutes). Calendar age (`max_age_days = 4` on `/health`) is diagnostic only and does **not** decide whether a new session is processed.
 - **Actions**:
   1. Guard: **fail** the run if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset (`required_configuration_missing` — not a healthy skip)
-  2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves fresh persisted snapshot without market fetch when preflight passes; recomputes only when stale/missing/outdated
+  2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves persisted snapshot without market fetch when it already matches the eligible session; recomputes when the tip predates that session (including unchanged allocations); preserves last-known-good on incomplete/lagging provider data
   3. **Bounded public publication verification** — poll `/api/ghostregime/today` and `/api/ghostregime/health` under a hard overall deadline of **120 seconds** (requests + body reads + sleeps included; abortable fetches). Require both endpoints to match the expected **persisted-row** identity (`date`, `row_engine_version`, `row_build_commit`, `row_computed_at_utc`). Serving-runtime `build_commit`/`engine_version` are not substitutes for row provenance. Does **not** retry the authenticated refresh.
   4. (Optional) Send Slack notification on failure, including verification and configuration failures (allowlisted diagnostics; best-effort redaction of known secret patterns — not a guarantee for arbitrary secrets)
 
@@ -104,7 +105,7 @@ For **core US ETF symbols** (SPY, GLD, EEM, HYG, IEF, TIP, TLT, UUP), the durabl
 | **Production** | May remain set | **Unset by default**; `true` only during approved emergency fallback, then unset after Yahoo verified |
 | **Local dev** | Optional for manual tests | Unset by default; `true` only with budget awareness |
 
-**After M2/M3/M4:** The weekday cron uses **`refresh=scheduled`**. Yahoo ETF fallback runs automatically when Stooq fails (no env flag). Marketstack runs only when Yahoo fails **and** ALLOW is set. Cron skips market fetch entirely when the persisted snapshot is fresh (`max_age_days = 4`, same as `/health`). Redeploy Production after any env change.
+**After M2/M3/M4 / GR2-1B.2:** The weekday cron uses **`refresh=scheduled`**. Yahoo ETF fallback runs automatically when Stooq fails (no env flag). Marketstack runs only when Yahoo fails **and** ALLOW is set. Cron skips market fetch when the persisted tip already matches the latest eligible completed US equity session (not when calendar age alone is ≤ 4). Redeploy Production after any env change.
 
 **Where to configure Marketstack (emergency recovery only):** Scheduled cron does **not** enable Marketstack by default. Paid fallback is operator-only via temporary `ALLOW_MARKETSTACK_FALLBACK` — see [MARKETSTACK_OPERATOR_REFRESH.md](./MARKETSTACK_OPERATOR_REFRESH.md). Market data for manual `force=1` runs inside the Vercel deployment.
 
@@ -145,7 +146,7 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/today
 curl -H "x-ghostregime-cron: YOUR_SECRET" \
   "https://ghost-allocator.vercel.app/api/ghostregime/today?refresh=scheduled"
 ```
-- May skip provider fetch when existing preflight says the snapshot is fresh
+- May skip provider fetch when session-aware preflight says the persisted tip already matches the eligible completed session
 - Otherwise computes and persists under existing rules
 - Query `cron_secret=` is still accepted; prefer the header
 
@@ -188,7 +189,7 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/health
 - `ok: true/false` - Service health
 - `status: "OK" | "WARN" | "NOT_READY"` - Status level
 - `latest` - Full persisted row
-- `freshness` - Age in days, max_age_days (4), is_fresh flag
+- `freshness` - Calendar age (`age_days`, `max_age_days` 4, `is_fresh`) plus session fields (`latest_eligible_session`, `latest_persisted_session`, `session_status`, `computation_valid`)
 - `warnings` - Array of warning messages (if any)
 
 ## Common Failure Modes (Check First)

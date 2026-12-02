@@ -80,6 +80,13 @@ export interface HistoryCheckDetail {
 /**
  * Serve-time only (not persisted): explains refresh vs carry-forward for operators and UI.
  */
+export type GhostRegimeSessionStatus =
+  | 'session_current'
+  | 'session_behind'
+  | 'no_eligible_session'
+  | 'future_dated'
+  | 'calendar_unavailable';
+
 export interface GhostRegimeServeMetadata {
   run_date_utc: string;
   latest_snapshot_date: string;
@@ -104,6 +111,12 @@ export interface GhostRegimeServeMetadata {
   refresh_error_summary?: string;
   /** Compact ETF provider chain summary (serve-time only; not persisted). */
   etf_provider_routing?: GhostRegimeEtfProviderRoutingSummary;
+  /** Latest eligible completed US equity session (serve-time; may be null). */
+  latest_eligible_session?: string | null;
+  /** Session freshness relative to eligible session (serve-time). */
+  session_status?: GhostRegimeSessionStatus;
+  /** Computation validity of the served tip (!stale). */
+  computation_valid?: boolean;
 }
 
 export interface GhostRegimeEtfProviderRoutingRow {
