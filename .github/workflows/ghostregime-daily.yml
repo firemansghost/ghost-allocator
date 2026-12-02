@@ -35,27 +35,51 @@ jobs:
         env:
           GHOSTREGIME_CRON_SECRET: ${{ secrets.GHOSTREGIME_CRON_SECRET }}
         run: |
+          set -euo pipefail
           SEED="data/ghostregime/seed/ghostregime_replay_history.csv"
-          SKIP="false"
+          FAIL="false"
+          REASONS=()
 
           if [ ! -f "$SEED" ]; then
-            echo "::warning::Seed file missing ($SEED); skipping daily job."
-            SKIP="true"
+            echo "::error::Seed file missing ($SEED)"
+            FAIL="true"
+            REASONS+=("seed_missing")
           elif [ ! -s "$SEED" ]; then
-            echo "::warning::Seed file empty ($SEED); skipping daily job."
-            SKIP="true"
+            echo "::error::Seed file empty ($SEED)"
+            FAIL="true"
+            REASONS+=("seed_empty")
           fi
 
           if [ -z "${GHOSTREGIME_CRON_SECRET:-}" ]; then
-            echo "::warning::GHOSTREGIME_CRON_SECRET not set; skipping daily job."
-            SKIP="true"
+            echo "::error::GHOSTREGIME_CRON_SECRET not set"
+            FAIL="true"
+            REASONS+=("cron_secret_missing")
           fi
 
-          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Configuration guard"
+            echo ""
+            if [ "$FAIL" = "true" ]; then
+              echo "### ❌ required_configuration_missing"
+              echo "- **Failure reason**: \`${REASONS[*]}\`"
+              echo "- **Note**: Missing seed or cron secret is a failed run, not a healthy skip."
+            else
+              echo "### ✅ Configuration present"
+              echo "- Seed file present and non-empty"
+              echo "- GHOSTREGIME_CRON_SECRET present"
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$FAIL" = "true" ]; then
+            echo "classification=required_configuration_missing" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "classification=configured" >> "$GITHUB_OUTPUT"
 
       - name: Scheduled refresh GhostRegime (persist latest when needed)
         id: refresh
-        if: steps.guard.outputs.skip != 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUTS_FORCE_REFRESH: ${{ inputs.force_refresh }}
@@ -373,68 +397,28 @@ jobs:
               f.write('\n'.join(summary_lines))
           PY
 
-      - name: Check GhostRegime health
-        id: health
-        if: steps.guard.outputs.skip != 'true'
+      - name: Verify public publication
+        id: verify
         env:
+          TODAY_URL: https://ghost-allocator.vercel.app/api/ghostregime/today
           HEALTH_URL: https://ghost-allocator.vercel.app/api/ghostregime/health
         run: |
           set -euo pipefail
-          HEALTH_RESP="$(curl -sS --fail --retry 2 --retry-delay 3 "${HEALTH_URL}?cb=$(date +%s)")"
-          echo "$HEALTH_RESP" > /tmp/health_response.json
-
-          python3 - <<'PY'
-          import json
-          import sys
-          import os
-          
-          with open('/tmp/health_response.json', 'r') as f:
-              health = json.load(f)
-
-          summary_lines = []
-          summary_lines.append("## Health Check")
-          summary_lines.append("")
-
-          if not health.get("ok"):
-              error_msg = f"❌ Health check failed: {health.get('status')} - {health.get('message','')}"
-              print(error_msg)
-              summary_lines.append(f"### ❌ {health.get('status')}")
-              summary_lines.append(f"**Message**: {health.get('message','')}")
-              
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-                  f.write('\n'.join(summary_lines))
-              sys.exit(1)
-
-          freshness = health.get("freshness", {})
-          warnings = health.get("warnings", [])
-          
-          if health.get("status") == "OK":
-              msg = f"✅ Health OK - Latest: {freshness.get('latest_date')}, Age: {freshness.get('age_days')} days"
-              print(msg)
-              summary_lines.append("### ✅ Health OK")
-              summary_lines.append(f"**Latest Date**: {freshness.get('latest_date')}")
-              summary_lines.append(f"**Age**: {freshness.get('age_days')} days")
-          else:
-              msg = f"⚠️  Health WARN - Latest: {freshness.get('latest_date')}, Age: {freshness.get('age_days')} days (max: {freshness.get('max_age_days')}), Status: {health.get('status')}"
-              print(msg)
-              summary_lines.append("### ⚠️ Health WARN")
-              summary_lines.append(f"**Latest Date**: {freshness.get('latest_date')}")
-              summary_lines.append(f"**Age**: {freshness.get('age_days')} days (max: {freshness.get('max_age_days')})")
-              if warnings:
-                  summary_lines.append("**Warnings**:")
-                  for warning in warnings:
-                      print(f"   ⚠️  {warning}")
-                      summary_lines.append(f"- {warning}")
-              # Don't fail on WARN (weekends/holidays are expected)
-          
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-              f.write('\n'.join(summary_lines))
-          PY
+          # Bounded read-after-write verification against public endpoints only.
+          # Does not retry the authenticated refresh request.
+          node scripts/ghostregime/verify-publication.mjs \
+            --refresh-json /tmp/refresh_response.json \
+            --today-url "${TODAY_URL}" \
+            --health-url "${HEALTH_URL}" \
+            --max-ms 120000 \
+            --interval-ms 5000 \
+            --summary-json /tmp/verify_result.json
 
       - name: Notify Slack on failure
-        if: failure() && steps.guard.outputs.skip != 'true'
+        if: failure()
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GUARD_CLASSIFICATION: ${{ steps.guard.outputs.classification }}
         run: |
           set -euo pipefail
           
@@ -446,27 +430,37 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           import urllib.request
           
           webhook_url = os.environ.get('SLACK_WEBHOOK_URL')
           if not webhook_url:
               exit(0)
+
+          def redact(text: str) -> str:
+              text = re.sub(r'x-ghostregime-cron\s*[:=]\s*\S+', 'x-ghostregime-cron: [REDACTED]', text, flags=re.I)
+              text = re.sub(r'cron_secret=[^&\s]+', 'cron_secret=[REDACTED]', text, flags=re.I)
+              text = re.sub(r'GHOSTREGIME_CRON_SECRET\s*[:=]\s*\S+', 'GHOSTREGIME_CRON_SECRET=[REDACTED]', text, flags=re.I)
+              text = re.sub(r'Bearer\s+\S+', 'Bearer [REDACTED]', text, flags=re.I)
+              return text
           
           # Read responses if available
           refresh_data = {}
-          health_data = {}
+          verify_data = {}
           
           try:
               with open('/tmp/refresh_response.json', 'r') as f:
                   refresh_data = json.load(f)
-          except:
+          except Exception:
               pass
           
           try:
-              with open('/tmp/health_response.json', 'r') as f:
-                  health_data = json.load(f)
-          except:
+              with open('/tmp/verify_result.json', 'r') as f:
+                  verify_data = json.load(f)
+          except Exception:
               pass
+
+          guard_classification = os.environ.get('GUARD_CLASSIFICATION') or ''
           
           # Build message
           message = {
@@ -481,13 +475,39 @@ jobs:
                   }
               ]
           }
-          
-          if refresh_data.get("error"):
+
+          if guard_classification == 'required_configuration_missing':
               message["blocks"].append({
                   "type": "section",
                   "text": {
                       "type": "mrkdwn",
-                      "text": f"*Error*: {refresh_data.get('error')}\n*Message*: {refresh_data.get('message', 'N/A')}"
+                      "text": "*Outcome*: `required_configuration_missing`\n*Detail*: Seed file or GHOSTREGIME_CRON_SECRET missing. This is a failed run, not a healthy skip."
+                  }
+              })
+          elif verify_data:
+              message["blocks"].append({
+                  "type": "section",
+                  "text": {
+                      "type": "mrkdwn",
+                      "text": redact(
+                          f"*Verification outcome*: `{verify_data.get('classification', 'unknown')}`\n"
+                          f"*Expected date*: `{verify_data.get('expectedDate', '—')}`\n"
+                          f"*Observed today*: `{verify_data.get('observedTodayDate', '—')}`\n"
+                          f"*Observed health*: `{verify_data.get('observedHealthDate', '—')}`\n"
+                          f"*Attempts*: `{verify_data.get('attempts', '—')}`\n"
+                          f"*Elapsed*: `{verify_data.get('elapsedMs', '—')}ms`\n"
+                          f"*Reason*: {verify_data.get('reason', 'N/A')}"
+                      )
+                  }
+              })
+          elif refresh_data.get("error"):
+              message["blocks"].append({
+                  "type": "section",
+                  "text": {
+                      "type": "mrkdwn",
+                      "text": redact(
+                          f"*Error*: {refresh_data.get('error')}\n*Message*: {refresh_data.get('message', 'N/A')}"
+                      )
                   }
               })
               if refresh_data.get("missing_core_symbols"):
@@ -512,16 +532,15 @@ jobs:
                   "type": "section",
                   "text": {
                       "type": "mrkdwn",
-                      "text": text
+                      "text": redact(text)
                   }
               })
-          
-          if health_data.get("status") == "NOT_READY":
+          else:
               message["blocks"].append({
                   "type": "section",
                   "text": {
                       "type": "mrkdwn",
-                      "text": f"*Health Status*: {health_data.get('status')}\n*Message*: {health_data.get('message', 'N/A')}"
+                      "text": "*Detail*: Refresh or verification failed. See workflow logs for classification."
                   }
               })
           

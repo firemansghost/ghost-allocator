@@ -1,5 +1,19 @@
 ﻿# HANDOFF
 
+## Last Session Summary (2026-12-02 — GR2-1B.1 GhostRegime workflow verification)
+GR2-1A recovery accepted. Live tip is **2026-12-01** / `ghostregime-v1.0.4` / DEFLATION / RISK OFF. GR2-1B.1 adds bounded public publication verification to `.github/workflows/ghostregime-daily.yml` via `scripts/ghostregime/verify-publication.mjs`, fails closed on missing seed/cron secret, and documents verification classifications in the GhostRegime runbook.
+
+**Do not** treat a green refresh step alone as verified publication. **Do not** dispatch production refresh from this PR. Next candidate scope: GR2-1B.2 (see PR / GR2-1B.1 report) — still operational hardening, not model research.
+
+## Priority for Next Session
+1. Review/merge GR2-1B.1 draft PR after independent review.
+2. Observe next scheduled/manual run for verification summary fields (no force refresh unless authorized).
+3. Keep deferred findings out of scope until separately authorized.
+4. GhostRegime remains **KEEP CURRENT** / `ghostregime-v1.0.4`. No R7/R8 / GhostMatrix / GhostMomentum.
+5. Vercel path classification remains path-based; `scripts/**` and `lib/**` changes **BUILD**.
+
+---
+
 ## Last Session Summary (2026-09-08 — Vercel deployment verification semantics repaired)
 Vercel V1 Ignored Build Step remains **WORKING AS DESIGNED**. Reporting contract repaired: expected path classification is not observed deployment.
 
