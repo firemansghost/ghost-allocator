@@ -1,6 +1,6 @@
 /**
- * Strict storage reads — confirmed missing vs failed read/parse.
- * Local fixtures + mocked Blob head/fetch only (no production Blob writes).
+ * Strict storage reads — authoritative missing vs failed read/parse (Correction K).
+ * Local fixtures + pure helpers only (no production Blob writes / live providers).
  */
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -13,11 +13,17 @@ import {
   readFileSync,
 } from 'fs';
 import { join } from 'path';
+import { BlobNotFoundError, BlobAccessError, BlobStoreNotFoundError } from '@vercel/blob';
 import {
   LocalFileAdapter,
   BlobStorageAdapter,
   isStorageNotFoundError,
+  classifyBlobContentFetchAfterHead,
+  isStrictSnapshotRecord,
+  parseStrictLatestJson,
+  parseStrictHistoryJsonl,
   scheduledHistoryBlocksPersist,
+  STORAGE_REASON,
 } from '../persistence';
 import type { GhostRegimeRow } from '../types';
 import { MODEL_VERSION } from '../config';
@@ -61,13 +67,100 @@ function sampleRow(date: string, overrides: Partial<GhostRegimeRow> = {}): Ghost
   };
 }
 
-describe('isStorageNotFoundError', () => {
-  it('recognizes 404 / not-found shapes', () => {
-    assert.strictEqual(isStorageNotFoundError({ statusCode: 404 }), true);
-    assert.strictEqual(isStorageNotFoundError({ code: 'ENOENT' }), true);
-    assert.strictEqual(isStorageNotFoundError(new Error('Blob Not Found')), true);
-    assert.strictEqual(isStorageNotFoundError({ statusCode: 500 }), false);
-    assert.strictEqual(isStorageNotFoundError(new Error('timeout')), false);
+describe('isStorageNotFoundError (authoritative)', () => {
+  it('accepts BlobNotFoundError and local ENOENT only', () => {
+    assert.strictEqual(isStorageNotFoundError(new BlobNotFoundError()), true);
+    assert.strictEqual(
+      isStorageNotFoundError(Object.assign(new Error('gone'), { code: 'ENOENT' })),
+      true
+    );
+    assert.strictEqual(
+      isStorageNotFoundError({
+        cause: Object.assign(new Error('nested'), { code: 'ENOENT' }),
+      }),
+      true
+    );
+  });
+
+  it('rejects network messages, bare 404 codes, and other Blob errors', () => {
+    assert.strictEqual(isStorageNotFoundError(new Error('resource not found upstream')), false);
+    assert.strictEqual(isStorageNotFoundError(new Error('HTTP 404 from CDN edge')), false);
+    assert.strictEqual(isStorageNotFoundError({ statusCode: 404 }), false);
+    assert.strictEqual(isStorageNotFoundError({ status: 404, message: 'not found' }), false);
+    assert.strictEqual(isStorageNotFoundError(new BlobAccessError()), false);
+    assert.strictEqual(isStorageNotFoundError(new BlobStoreNotFoundError()), false);
+    assert.strictEqual(isStorageNotFoundError({ code: 'EACCES' }), false);
+    assert.strictEqual(isStorageNotFoundError(null), false);
+  });
+});
+
+describe('classifyBlobContentFetchAfterHead', () => {
+  it('treats post-head HTTP 404 as inconsistent error, not missing', () => {
+    const r = classifyBlobContentFetchAfterHead(404, 'latest');
+    assert.strictEqual(r.ok, false);
+    if (!r.ok) {
+      assert.strictEqual(r.reason, STORAGE_REASON.LATEST_CONTENT_MISSING_AFTER_HEAD);
+    }
+    const h = classifyBlobContentFetchAfterHead(404, 'history');
+    assert.strictEqual(h.ok, false);
+    if (!h.ok) {
+      assert.strictEqual(h.reason, STORAGE_REASON.HISTORY_CONTENT_MISSING_AFTER_HEAD);
+    }
+  });
+
+  it('maps other non-OK statuses to fixed fetch codes', () => {
+    const r = classifyBlobContentFetchAfterHead(503, 'latest');
+    assert.strictEqual(r.ok, false);
+    if (!r.ok) assert.strictEqual(r.reason, `${STORAGE_REASON.LATEST_FETCH_HTTP}_503`);
+    assert.deepStrictEqual(classifyBlobContentFetchAfterHead(200, 'history'), { ok: true });
+  });
+});
+
+describe('strict snapshot record shape', () => {
+  it('rejects null, primitives, arrays, and invalid dates', () => {
+    assert.strictEqual(isStrictSnapshotRecord(null), false);
+    assert.strictEqual(isStrictSnapshotRecord(42), false);
+    assert.strictEqual(isStrictSnapshotRecord('2026-06-12'), false);
+    assert.strictEqual(isStrictSnapshotRecord([{ date: '2026-06-12' }]), false);
+    assert.strictEqual(isStrictSnapshotRecord({ date: 'not-a-date' }), false);
+    assert.strictEqual(isStrictSnapshotRecord({ date: '2026-13-40' }), false);
+    assert.strictEqual(isStrictSnapshotRecord({}), false);
+  });
+
+  it('accepts legacy objects with valid date without modern provenance', () => {
+    assert.strictEqual(isStrictSnapshotRecord({ date: '2026-06-12' }), true);
+    assert.strictEqual(isStrictSnapshotRecord(sampleRow('2026-06-15')), true);
+  });
+
+  it('parseStrictLatestJson rejects null JSON and malformed shapes', () => {
+    assert.deepStrictEqual(parseStrictLatestJson('null'), {
+      status: 'error',
+      reason: STORAGE_REASON.LATEST_RECORD_INVALID_SHAPE,
+    });
+    assert.deepStrictEqual(parseStrictLatestJson('"x"'), {
+      status: 'error',
+      reason: STORAGE_REASON.LATEST_RECORD_INVALID_SHAPE,
+    });
+    assert.deepStrictEqual(parseStrictLatestJson('{'), {
+      status: 'error',
+      reason: STORAGE_REASON.LATEST_PARSE_INVALID_JSON,
+    });
+    const ok = parseStrictLatestJson(JSON.stringify({ date: '2026-06-12', regime: 'GOLDILOCKS' }));
+    assert.strictEqual(ok.status, 'ok');
+  });
+
+  it('parseStrictHistoryJsonl rejects invalid lines with fixed codes', () => {
+    assert.deepStrictEqual(parseStrictHistoryJsonl('null\n'), {
+      status: 'error',
+      reason: STORAGE_REASON.HISTORY_RECORD_INVALID_SHAPE,
+    });
+    assert.deepStrictEqual(parseStrictHistoryJsonl('{bad\n'), {
+      status: 'error',
+      reason: STORAGE_REASON.HISTORY_PARSE_INVALID_JSON,
+    });
+    const ok = parseStrictHistoryJsonl(`${JSON.stringify({ date: '2026-06-12' })}\n`);
+    assert.strictEqual(ok.status, 'ok');
+    if (ok.status === 'ok') assert.strictEqual(ok.rows.length, 1);
   });
 });
 
@@ -104,10 +197,18 @@ describe('LocalFileAdapter strict reads', () => {
 
     writeFileSync(join(FIXTURE_DIR, 'latest.json'), '{broken', 'utf-8');
     const bad = await adapter.readLatestStrict();
-    assert.strictEqual(bad.status, 'error');
-    assert.ok(bad.status === 'error' && bad.reason.includes('latest_parse'));
+    assert.deepStrictEqual(bad, {
+      status: 'error',
+      reason: STORAGE_REASON.LATEST_PARSE_INVALID_JSON,
+    });
 
-    // Permissive path still collapses error → null (public-read contract).
+    writeFileSync(join(FIXTURE_DIR, 'latest.json'), 'null', 'utf-8');
+    const nullShape = await adapter.readLatestStrict();
+    assert.deepStrictEqual(nullShape, {
+      status: 'error',
+      reason: STORAGE_REASON.LATEST_RECORD_INVALID_SHAPE,
+    });
+
     assert.strictEqual(await adapter.readLatest(), null);
   });
 
@@ -117,15 +218,15 @@ describe('LocalFileAdapter strict reads', () => {
 
     writeFileSync(join(FIXTURE_DIR, 'history.jsonl'), '{"date":"2026-06-12"}\n{not-json\n', 'utf-8');
     const bad = await adapter.readHistoryStrict();
-    assert.strictEqual(bad.status, 'error');
-    assert.ok(bad.status === 'error' && bad.reason.includes('history_parse_failed'));
+    assert.deepStrictEqual(bad, {
+      status: 'error',
+      reason: STORAGE_REASON.HISTORY_PARSE_INVALID_JSON,
+    });
   });
 
   it('failed history read inside append preserves existing history bytes', async () => {
     const adapter = new LocalFileAdapter(FIXTURE_DIR);
     const prior = `${JSON.stringify(sampleRow('2026-06-12'))}\n`;
-    writeFileSync(join(FIXTURE_DIR, 'history.jsonl'), prior, 'utf-8');
-    // Corrupt after establishing bytes — append must not rewrite from a failed read.
     writeFileSync(join(FIXTURE_DIR, 'history.jsonl'), prior + '{bad-line\n', 'utf-8');
     const before = readFileSync(join(FIXTURE_DIR, 'history.jsonl'));
     await assert.rejects(
@@ -133,6 +234,17 @@ describe('LocalFileAdapter strict reads', () => {
       /GHOSTREGIME_STORAGE_HISTORY_READ_FAILED/
     );
     assert.ok(readFileSync(join(FIXTURE_DIR, 'history.jsonl')).equals(before));
+  });
+
+  it('invalid history record shape cannot authorize append overwrite', async () => {
+    const adapter = new LocalFileAdapter(FIXTURE_DIR);
+    const bytes = 'null\n';
+    writeFileSync(join(FIXTURE_DIR, 'history.jsonl'), bytes, 'utf-8');
+    await assert.rejects(
+      () => adapter.appendToHistory(sampleRow('2026-06-15')),
+      /GHOSTREGIME_STORAGE_HISTORY_READ_FAILED:history_record_invalid_shape/
+    );
+    assert.strictEqual(readFileSync(join(FIXTURE_DIR, 'history.jsonl'), 'utf-8'), bytes);
   });
 
   it('successful append preserves prior rows', async () => {
@@ -149,14 +261,9 @@ describe('LocalFileAdapter strict reads', () => {
   });
 });
 
-describe('BlobStorageAdapter not-found classification (no live Blob I/O)', () => {
-  it('treats vercel-blob style 404 errors as confirmed missing', () => {
-    const err = Object.assign(new Error('The requested blob does not exist'), {
-      statusCode: 404,
-      name: 'BlobNotFoundError',
-    });
-    assert.strictEqual(isStorageNotFoundError(err), true);
-    // Adapter construction remains cheap; methods share the same not-found helper.
+describe('BlobStorageAdapter classification wiring', () => {
+  it('exposes BlobNotFoundError path via isStorageNotFoundError', () => {
+    assert.strictEqual(isStorageNotFoundError(new BlobNotFoundError()), true);
     assert.ok(new BlobStorageAdapter('test-token'));
   });
 });

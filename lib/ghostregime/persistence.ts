@@ -12,11 +12,12 @@
  * Writes remain separate (latest / history / meta) and are not transactional.
  */
 
-import { put, head } from '@vercel/blob';
+import { put, head, BlobNotFoundError } from '@vercel/blob';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join } from 'path';
 import type { GhostRegimeRow, StorageMeta } from './types';
 import { BLOB_KEYS, MODEL_VERSION } from './config';
+import { isIsoCalendarDate } from './usEquityCalendar';
 
 /**
  * Get blob key with model version prefix
@@ -35,6 +36,22 @@ export type StrictHistoryRead =
   | { status: 'missing' }
   | { status: 'error'; reason: string };
 
+/** Fixed diagnostic codes — do not embed arbitrary exception message text. */
+export const STORAGE_REASON = {
+  LATEST_HEAD_FAILED: 'latest_head_failed',
+  LATEST_FETCH_HTTP: 'latest_fetch_http',
+  LATEST_CONTENT_MISSING_AFTER_HEAD: 'latest_content_missing_after_head',
+  LATEST_PARSE_INVALID_JSON: 'latest_parse_invalid_json',
+  LATEST_RECORD_INVALID_SHAPE: 'latest_record_invalid_shape',
+  LATEST_READ_FAILED: 'latest_read_failed',
+  HISTORY_HEAD_FAILED: 'history_head_failed',
+  HISTORY_FETCH_HTTP: 'history_fetch_http',
+  HISTORY_CONTENT_MISSING_AFTER_HEAD: 'history_content_missing_after_head',
+  HISTORY_PARSE_INVALID_JSON: 'history_parse_invalid_json',
+  HISTORY_RECORD_INVALID_SHAPE: 'history_record_invalid_shape',
+  HISTORY_READ_FAILED: 'history_read_failed',
+} as const;
+
 export interface StorageAdapter {
   readHistory(): Promise<GhostRegimeRow[]>;
   readLatest(): Promise<GhostRegimeRow | null>;
@@ -47,44 +64,94 @@ export interface StorageAdapter {
   writeMeta(meta: StorageMeta): Promise<void>;
 }
 
+/**
+ * Authoritative missing-object classification only:
+ * - Vercel Blob SDK `BlobNotFoundError` (typed)
+ * - Node filesystem `ENOENT`
+ *
+ * Deliberately ignores message/name/statusCode substring heuristics so a network
+ * failure mentioning "not found" or "404" cannot authorize cold-start publication.
+ */
 export function isStorageNotFoundError(error: unknown): boolean {
-  if (error == null) return false;
-  if (typeof error !== 'object') {
-    return typeof error === 'string' && /not\s*found|404/i.test(error);
-  }
-  const e = error as {
-    statusCode?: number;
-    status?: number;
-    code?: string;
-    name?: string;
-    message?: string;
-    cause?: unknown;
-  };
-  if (e.statusCode === 404 || e.status === 404) return true;
-  if (typeof e.code === 'string' && /not[_\s]?found|ENOENT|404/i.test(e.code)) return true;
-  if (typeof e.name === 'string' && /notfound|blob.*not.*found/i.test(e.name)) return true;
-  if (typeof e.message === 'string' && /not\s*found|no such file|ENOENT|\b404\b/i.test(e.message)) {
-    return true;
-  }
-  if (e.cause) return isStorageNotFoundError(e.cause);
+  if (error == null || typeof error !== 'object') return false;
+  if (error instanceof BlobNotFoundError) return true;
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === 'ENOENT') return true;
+  // Unwrap one typed cause level (e.g. fs errors nested by wrappers).
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && cause !== error) return isStorageNotFoundError(cause);
   return false;
 }
 
-function errorReason(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message) return error.message.slice(0, 200);
-  if (typeof error === 'string') return error.slice(0, 200);
-  return fallback;
+/**
+ * After Blob `head` established object existence, content-fetch failures
+ * (including HTTP 404) are inconsistent reads — never "confirmed missing".
+ */
+export function classifyBlobContentFetchAfterHead(
+  httpStatus: number,
+  kind: 'latest' | 'history'
+): { ok: true } | { ok: false; reason: string } {
+  if (httpStatus === 404) {
+    return {
+      ok: false,
+      reason:
+        kind === 'latest'
+          ? STORAGE_REASON.LATEST_CONTENT_MISSING_AFTER_HEAD
+          : STORAGE_REASON.HISTORY_CONTENT_MISSING_AFTER_HEAD,
+    };
+  }
+  if (httpStatus < 200 || httpStatus >= 300) {
+    return {
+      ok: false,
+      reason: `${
+        kind === 'latest' ? STORAGE_REASON.LATEST_FETCH_HTTP : STORAGE_REASON.HISTORY_FETCH_HTTP
+      }_${httpStatus}`,
+    };
+  }
+  return { ok: true };
 }
 
-function parseHistoryJsonl(text: string): GhostRegimeRow[] {
+/**
+ * Minimal shape gate for strict publication reads.
+ * Requires a real object with a valid ISO calendar `date`.
+ * Does not require modern provenance fields (legacy/recovery tips remain identifiable).
+ */
+export function isStrictSnapshotRecord(value: unknown): value is GhostRegimeRow {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const date = (value as { date?: unknown }).date;
+  return typeof date === 'string' && isIsoCalendarDate(date);
+}
+
+export function parseStrictLatestJson(text: string): StrictLatestRead {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { status: 'error', reason: STORAGE_REASON.LATEST_PARSE_INVALID_JSON };
+  }
+  if (!isStrictSnapshotRecord(parsed)) {
+    return { status: 'error', reason: STORAGE_REASON.LATEST_RECORD_INVALID_SHAPE };
+  }
+  return { status: 'ok', row: parsed };
+}
+
+export function parseStrictHistoryJsonl(text: string): StrictHistoryRead {
+  if (!text.trim()) return { status: 'ok', rows: [] };
   const lines = text.trim().split('\n').filter((l) => l.trim());
-  return lines.map((line, index) => {
+  const rows: GhostRegimeRow[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    let parsed: unknown;
     try {
-      return JSON.parse(line) as GhostRegimeRow;
-    } catch (err) {
-      throw new Error(`history_parse_failed:line_${index + 1}:${errorReason(err, 'invalid_json')}`);
+      parsed = JSON.parse(lines[i]);
+    } catch {
+      return { status: 'error', reason: STORAGE_REASON.HISTORY_PARSE_INVALID_JSON };
     }
-  });
+    if (!isStrictSnapshotRecord(parsed)) {
+      return { status: 'error', reason: STORAGE_REASON.HISTORY_RECORD_INVALID_SHAPE };
+    }
+    rows.push(parsed);
+  }
+  return { status: 'ok', rows };
 }
 
 /**
@@ -124,23 +191,16 @@ export class BlobStorageAdapter implements StorageAdapter {
         blob = await head(blobKey, { token: this.token });
       } catch (error) {
         if (isStorageNotFoundError(error)) return { status: 'missing' };
-        return { status: 'error', reason: `history_head:${errorReason(error, 'head_failed')}` };
+        return { status: 'error', reason: STORAGE_REASON.HISTORY_HEAD_FAILED };
       }
       const response = await fetch(blob.url, { cache: 'no-store' });
-      if (response.status === 404) return { status: 'missing' };
-      if (!response.ok) {
-        return { status: 'error', reason: `history_fetch_http_${response.status}` };
-      }
+      const fetchGate = classifyBlobContentFetchAfterHead(response.status, 'history');
+      if (!fetchGate.ok) return { status: 'error', reason: fetchGate.reason };
       const text = await response.text();
-      if (!text.trim()) return { status: 'ok', rows: [] };
-      try {
-        return { status: 'ok', rows: parseHistoryJsonl(text) };
-      } catch (error) {
-        return { status: 'error', reason: errorReason(error, 'history_parse_failed') };
-      }
+      return parseStrictHistoryJsonl(text);
     } catch (error) {
       if (isStorageNotFoundError(error)) return { status: 'missing' };
-      return { status: 'error', reason: `history_read:${errorReason(error, 'read_failed')}` };
+      return { status: 'error', reason: STORAGE_REASON.HISTORY_READ_FAILED };
     }
   }
 
@@ -152,22 +212,16 @@ export class BlobStorageAdapter implements StorageAdapter {
         blob = await head(blobKey, { token: this.token });
       } catch (error) {
         if (isStorageNotFoundError(error)) return { status: 'missing' };
-        return { status: 'error', reason: `latest_head:${errorReason(error, 'head_failed')}` };
+        return { status: 'error', reason: STORAGE_REASON.LATEST_HEAD_FAILED };
       }
       const response = await fetch(blob.url, { cache: 'no-store' });
-      if (response.status === 404) return { status: 'missing' };
-      if (!response.ok) {
-        return { status: 'error', reason: `latest_fetch_http_${response.status}` };
-      }
-      try {
-        const json = (await response.json()) as GhostRegimeRow;
-        return { status: 'ok', row: json };
-      } catch (error) {
-        return { status: 'error', reason: `latest_parse:${errorReason(error, 'invalid_json')}` };
-      }
+      const fetchGate = classifyBlobContentFetchAfterHead(response.status, 'latest');
+      if (!fetchGate.ok) return { status: 'error', reason: fetchGate.reason };
+      const text = await response.text();
+      return parseStrictLatestJson(text);
     } catch (error) {
       if (isStorageNotFoundError(error)) return { status: 'missing' };
-      return { status: 'error', reason: `latest_read:${errorReason(error, 'read_failed')}` };
+      return { status: 'error', reason: STORAGE_REASON.LATEST_READ_FAILED };
     }
   }
 
@@ -301,11 +355,10 @@ export class LocalFileAdapter implements StorageAdapter {
     try {
       if (!existsSync(path)) return { status: 'missing' };
       const content = readFileSync(path, 'utf-8');
-      if (!content.trim()) return { status: 'ok', rows: [] };
-      return { status: 'ok', rows: parseHistoryJsonl(content) };
+      return parseStrictHistoryJsonl(content);
     } catch (error) {
       if (isStorageNotFoundError(error)) return { status: 'missing' };
-      return { status: 'error', reason: `history_read:${errorReason(error, 'read_failed')}` };
+      return { status: 'error', reason: STORAGE_REASON.HISTORY_READ_FAILED };
     }
   }
 
@@ -314,14 +367,10 @@ export class LocalFileAdapter implements StorageAdapter {
     try {
       if (!existsSync(path)) return { status: 'missing' };
       const content = readFileSync(path, 'utf-8');
-      try {
-        return { status: 'ok', row: JSON.parse(content) as GhostRegimeRow };
-      } catch (error) {
-        return { status: 'error', reason: `latest_parse:${errorReason(error, 'invalid_json')}` };
-      }
+      return parseStrictLatestJson(content);
     } catch (error) {
       if (isStorageNotFoundError(error)) return { status: 'missing' };
-      return { status: 'error', reason: `latest_read:${errorReason(error, 'read_failed')}` };
+      return { status: 'error', reason: STORAGE_REASON.LATEST_READ_FAILED };
     }
   }
 
