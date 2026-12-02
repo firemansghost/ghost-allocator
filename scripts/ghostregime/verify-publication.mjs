@@ -4,19 +4,21 @@
  *
  * Pure Node ESM (no package imports). Used by:
  * - `.github/workflows/ghostregime-daily.yml` after a successful refresh
- * - deterministic unit tests via injectable fetch/sleep
+ * - deterministic unit tests via injectable fetch/sleep/now
  *
  * Does NOT call authenticated refresh endpoints.
+ * Regex redaction is best-effort sanitization for known patterns only —
+ * it does not guarantee removal of arbitrary secrets. Prefer allowlisted diagnostics.
  */
 
-/** @typedef {'match' | 'stale_previous' | 'unexpected_newer_or_conflict' | 'endpoint_disagreement' | 'malformed' | 'http_error'} AttemptClass */
+/** @typedef {'match' | 'stale_previous' | 'unexpected_newer_or_conflict'} AttemptClass */
 
 /**
  * @typedef {object} SnapshotIdentity
  * @property {string} date
- * @property {string | null} engineVersion
- * @property {string | null} buildCommit
- * @property {string | null} computedAt
+ * @property {string} engineVersion
+ * @property {string} buildCommit
+ * @property {string} computedAt
  */
 
 /**
@@ -31,8 +33,6 @@
  * @property {string | null} observedHealthDate
  * @property {string | null} freshnessStatus
  * @property {SnapshotIdentity | null} expected
- * @property {object | null} lastToday
- * @property {object | null} lastHealth
  */
 
 export const DEFAULT_MAX_MS = 120_000;
@@ -47,16 +47,18 @@ export const OUTCOME = Object.freeze({
   INVALID_OR_UNEXPECTED_RESPONSE: 'invalid_or_unexpected_response',
 });
 
-const PERSIST_OK_OUTCOMES = new Set([
-  'scheduled_recomputed_and_persisted',
-  'computed_and_persisted',
-  'scheduled_served_persisted_no_fetch',
-]);
+/** Supported refresh_attempt → refresh_outcome combinations for successful verification. */
+export const SUPPORTED_REFRESH_COMBINATIONS = Object.freeze({
+  scheduled: Object.freeze([
+    'scheduled_recomputed_and_persisted',
+    'scheduled_served_persisted_no_fetch',
+    'computed_and_persisted',
+  ]),
+  force: Object.freeze(['computed_and_persisted']),
+});
 
-const RECOMPUTE_OUTCOMES = new Set([
-  'scheduled_recomputed_and_persisted',
-  'computed_and_persisted',
-]);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const RECOGNIZED_HEALTH_STATUS = new Set(['OK', 'WARN']);
 
 /**
  * @param {unknown} value
@@ -77,9 +79,45 @@ function asNonEmptyString(value) {
 }
 
 /**
- * Extract expected persisted snapshot identity from a refresh API response.
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isIsoCalendarDate(value) {
+  if (!asNonEmptyString(value)) return false;
+  if (!ISO_DATE_RE.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+/**
+ * Validate configured timing values.
+ * @param {unknown} maxMs
+ * @param {unknown} intervalMs
+ * @returns {{ ok: true, maxMs: number, intervalMs: number } | { ok: false, reason: string }}
+ */
+export function validateTimingArgs(maxMs, intervalMs) {
+  if (!Number.isFinite(maxMs) || /** @type {number} */ (maxMs) <= 0) {
+    return { ok: false, reason: `Invalid maxMs: ${String(maxMs)}` };
+  }
+  if (!Number.isFinite(intervalMs) || /** @type {number} */ (intervalMs) <= 0) {
+    return { ok: false, reason: `Invalid intervalMs: ${String(intervalMs)}` };
+  }
+  return {
+    ok: true,
+    maxMs: /** @type {number} */ (maxMs),
+    intervalMs: /** @type {number} */ (intervalMs),
+  };
+}
+
+/**
+ * Extract expected persisted-row identity from a refresh API response.
+ * Uses row_* fields only (not serving-runtime engine_version/build_commit).
  * @param {unknown} refreshData
- * @returns {{ ok: true, identity: SnapshotIdentity, refreshOutcome: string | null } | { ok: false, classification: string, reason: string }}
  */
 export function extractExpectedIdentity(refreshData) {
   if (!isPlainObject(refreshData)) {
@@ -106,6 +144,15 @@ export function extractExpectedIdentity(refreshData) {
     };
   }
 
+  const dataSource = asNonEmptyString(refreshData.data_source);
+  if (dataSource === 'computed_forced_unpersisted' || dataSource === 'computed_debug') {
+    return {
+      ok: false,
+      classification: OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE,
+      reason: `Refresh did not persist a latest snapshot (data_source=${dataSource})`,
+    };
+  }
+
   const serveMetadata = isPlainObject(refreshData.serve_metadata)
     ? refreshData.serve_metadata
     : null;
@@ -116,38 +163,43 @@ export function extractExpectedIdentity(refreshData) {
     ? asNonEmptyString(serveMetadata.refresh_attempt)
     : null;
 
-  if (refreshAttempt === 'force' && refreshOutcome !== 'computed_and_persisted') {
+  if (!refreshAttempt || !refreshOutcome) {
     return {
       ok: false,
-      classification: OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE,
-      reason: `Force refresh did not persist (refresh_outcome=${refreshOutcome || 'missing'})`,
+      classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
+      reason: 'Refresh serve_metadata missing refresh_attempt or refresh_outcome',
     };
   }
 
-  if (refreshAttempt === 'scheduled' && refreshOutcome && !PERSIST_OK_OUTCOMES.has(refreshOutcome)) {
+  const supported = SUPPORTED_REFRESH_COMBINATIONS[refreshAttempt];
+  if (!supported || !supported.includes(refreshOutcome)) {
     return {
       ok: false,
       classification: OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE,
-      reason: `Scheduled refresh unexpected outcome (refresh_outcome=${refreshOutcome})`,
+      reason: `Unsupported refresh combination (attempt=${refreshAttempt}, outcome=${refreshOutcome})`,
     };
   }
 
   const date = asNonEmptyString(refreshData.date);
-  if (!date) {
+  if (!date || !isIsoCalendarDate(date)) {
     return {
       ok: false,
       classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
-      reason: 'Refresh response missing date',
+      reason: 'Refresh response missing valid ISO calendar date',
     };
   }
 
-  const engineVersion =
-    asNonEmptyString(refreshData.row_engine_version) ||
-    asNonEmptyString(refreshData.engine_version);
-  const buildCommit =
-    asNonEmptyString(refreshData.row_build_commit) ||
-    asNonEmptyString(refreshData.build_commit);
+  const engineVersion = asNonEmptyString(refreshData.row_engine_version);
+  const buildCommit = asNonEmptyString(refreshData.row_build_commit);
   const computedAt = asNonEmptyString(refreshData.row_computed_at_utc);
+  if (!engineVersion || !buildCommit || !computedAt) {
+    return {
+      ok: false,
+      classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
+      reason:
+        'Refresh response missing required persisted-row provenance (row_engine_version, row_build_commit, row_computed_at_utc)',
+    };
+  }
 
   return {
     ok: true,
@@ -158,28 +210,32 @@ export function extractExpectedIdentity(refreshData) {
       computedAt,
     },
     refreshOutcome,
+    refreshAttempt,
   };
 }
 
 /**
- * Map a successful refresh outcome + verification into a workflow classification.
- * @param {string | null} refreshOutcome
- * @returns {string}
+ * Map a supported refresh outcome to a success classification.
+ * Unsupported outcomes must not reach this helper.
+ * @param {string} refreshOutcome
  */
 export function successClassificationForRefreshOutcome(refreshOutcome) {
   if (refreshOutcome === 'scheduled_served_persisted_no_fetch') {
     return OUTCOME.EXISTING_SNAPSHOT_SERVED_AND_VERIFIED;
   }
-  if (refreshOutcome && RECOMPUTE_OUTCOMES.has(refreshOutcome)) {
+  if (
+    refreshOutcome === 'scheduled_recomputed_and_persisted' ||
+    refreshOutcome === 'computed_and_persisted'
+  ) {
     return OUTCOME.RECOMPUTED_PERSISTED_AND_VERIFIED;
   }
-  // Force / other persist-success paths that still verified publicly.
-  return OUTCOME.RECOMPUTED_PERSISTED_AND_VERIFIED;
+  throw new Error(`Unsupported refresh outcome for success classification: ${refreshOutcome}`);
 }
 
 /**
+ * Extract persisted-row identity from public /today.
+ * Does not fall back to serving-runtime build_commit/engine_version.
  * @param {unknown} todayData
- * @returns {{ ok: true, identity: SnapshotIdentity } | { ok: false, reason: string }}
  */
 export function extractTodayIdentity(todayData) {
   if (!isPlainObject(todayData)) {
@@ -188,141 +244,173 @@ export function extractTodayIdentity(todayData) {
   if ('error' in todayData) {
     return { ok: false, reason: `/today error: ${String(todayData.error)}` };
   }
-  const date = asNonEmptyString(todayData.date);
-  if (!date) {
-    return { ok: false, reason: '/today missing date' };
+  if (todayData.stale === true) {
+    return {
+      ok: false,
+      reason: `/today computation-stale=true (${asNonEmptyString(todayData.stale_reason) || 'no reason'})`,
+    };
   }
+
+  const date = asNonEmptyString(todayData.date);
+  if (!date || !isIsoCalendarDate(date)) {
+    return { ok: false, reason: '/today missing valid ISO calendar date' };
+  }
+
+  const engineVersion = asNonEmptyString(todayData.row_engine_version);
+  const buildCommit = asNonEmptyString(todayData.row_build_commit);
+  const computedAt = asNonEmptyString(todayData.row_computed_at_utc);
+  if (!engineVersion || !buildCommit || !computedAt) {
+    return {
+      ok: false,
+      reason:
+        '/today missing required persisted-row provenance (row_engine_version, row_build_commit, row_computed_at_utc)',
+    };
+  }
+
   return {
     ok: true,
-    identity: {
-      date,
-      engineVersion:
-        asNonEmptyString(todayData.row_engine_version) ||
-        asNonEmptyString(todayData.engine_version),
-      buildCommit:
-        asNonEmptyString(todayData.row_build_commit) ||
-        asNonEmptyString(todayData.build_commit),
-      computedAt: asNonEmptyString(todayData.row_computed_at_utc),
-    },
+    identity: { date, engineVersion, buildCommit, computedAt },
+    servingBuildCommit: asNonEmptyString(todayData.build_commit),
+    servingEngineVersion: asNonEmptyString(todayData.engine_version),
   };
 }
 
 /**
+ * Extract persisted-row identity + freshness from public /health.
+ * Uses latest.row_* only — never health-level serving build_commit as row identity.
  * @param {unknown} healthData
- * @returns {{ ok: true, identity: SnapshotIdentity, freshnessStatus: string | null } | { ok: false, reason: string }}
  */
 export function extractHealthIdentity(healthData) {
   if (!isPlainObject(healthData)) {
     return { ok: false, reason: '/health response is not a JSON object' };
   }
-  if (healthData.ok === false || healthData.status === 'NOT_READY') {
+  if (healthData.ok !== true) {
+    return { ok: false, reason: `/health ok!==true (${String(healthData.status || 'unknown')})` };
+  }
+
+  const status = asNonEmptyString(healthData.status);
+  if (!status || !RECOGNIZED_HEALTH_STATUS.has(status)) {
     return {
       ok: false,
-      reason: `/health not ready (${String(healthData.status || 'unknown')})`,
+      reason: `/health unrecognized status (${String(healthData.status || 'missing')})`,
     };
   }
 
   const latest = isPlainObject(healthData.latest) ? healthData.latest : null;
   const freshness = isPlainObject(healthData.freshness) ? healthData.freshness : null;
-  const date =
-    (latest && asNonEmptyString(latest.date)) ||
-    (freshness && asNonEmptyString(freshness.latest_date));
-  if (!date) {
-    return { ok: false, reason: '/health missing latest date' };
+  if (!latest || !freshness) {
+    return { ok: false, reason: '/health missing latest or freshness object' };
+  }
+
+  const latestDate = asNonEmptyString(latest.date);
+  const freshnessDate = asNonEmptyString(freshness.latest_date);
+  if (!latestDate || !isIsoCalendarDate(latestDate)) {
+    return { ok: false, reason: '/health.latest missing valid ISO calendar date' };
+  }
+  if (!freshnessDate || !isIsoCalendarDate(freshnessDate)) {
+    return { ok: false, reason: '/health.freshness missing valid latest_date' };
+  }
+  if (latestDate !== freshnessDate) {
+    return {
+      ok: false,
+      reason: `/health latest.date (${latestDate}) != freshness.latest_date (${freshnessDate})`,
+    };
+  }
+
+  if (
+    typeof freshness.age_days !== 'number' ||
+    !Number.isFinite(freshness.age_days) ||
+    typeof freshness.max_age_days !== 'number' ||
+    !Number.isFinite(freshness.max_age_days) ||
+    typeof freshness.is_fresh !== 'boolean'
+  ) {
+    return { ok: false, reason: '/health.freshness missing required numeric/boolean fields' };
+  }
+
+  if (latest.stale === true) {
+    return {
+      ok: false,
+      reason: `/health.latest computation-stale=true (${asNonEmptyString(latest.stale_reason) || 'no reason'})`,
+    };
+  }
+
+  const engineVersion = asNonEmptyString(latest.row_engine_version);
+  const buildCommit = asNonEmptyString(latest.row_build_commit);
+  const computedAt = asNonEmptyString(latest.row_computed_at_utc);
+  if (!engineVersion || !buildCommit || !computedAt) {
+    return {
+      ok: false,
+      reason:
+        '/health.latest missing required persisted-row provenance (row_engine_version, row_build_commit, row_computed_at_utc)',
+    };
   }
 
   return {
     ok: true,
     identity: {
-      date,
-      engineVersion:
-        (latest && asNonEmptyString(latest.row_engine_version)) ||
-        asNonEmptyString(healthData.engine_version),
-      buildCommit:
-        (latest && asNonEmptyString(latest.row_build_commit)) ||
-        asNonEmptyString(healthData.build_commit),
-      computedAt: latest ? asNonEmptyString(latest.row_computed_at_utc) : null,
+      date: latestDate,
+      engineVersion,
+      buildCommit,
+      computedAt,
     },
-    freshnessStatus: asNonEmptyString(healthData.status),
+    freshnessStatus: status,
+    servingBuildCommit: asNonEmptyString(healthData.build_commit),
+    servingEngineVersion: asNonEmptyString(healthData.engine_version),
   };
 }
 
 /**
- * Compare observed identity to expected.
- * - exact match on date
- * - when expected provides provenance fields, observed must match those too
- * - older date => stale_previous (retry)
- * - newer date or same-date provenance conflict => unexpected
- *
+ * Compare observed persisted identity to expected.
+ * Required expected provenance fields must be present and equal on observed.
  * @param {SnapshotIdentity} expected
  * @param {SnapshotIdentity} observed
- * @returns {'match' | 'stale_previous' | 'unexpected_newer_or_conflict'}
+ * @returns {AttemptClass}
  */
 export function compareIdentities(expected, observed) {
-  if (observed.date < expected.date) {
-    return 'stale_previous';
-  }
-  if (observed.date > expected.date) {
-    return 'unexpected_newer_or_conflict';
-  }
+  if (observed.date < expected.date) return 'stale_previous';
+  if (observed.date > expected.date) return 'unexpected_newer_or_conflict';
 
-  // Same date — check available provenance.
-  if (expected.engineVersion && observed.engineVersion && expected.engineVersion !== observed.engineVersion) {
+  if (observed.engineVersion !== expected.engineVersion) {
     return 'unexpected_newer_or_conflict';
   }
-  if (expected.buildCommit && observed.buildCommit && expected.buildCommit !== observed.buildCommit) {
+  if (observed.buildCommit !== expected.buildCommit) {
     return 'unexpected_newer_or_conflict';
   }
-  if (expected.computedAt && observed.computedAt && expected.computedAt !== observed.computedAt) {
+  if (observed.computedAt !== expected.computedAt) {
     return 'unexpected_newer_or_conflict';
   }
-
   return 'match';
 }
 
 /**
- * @param {SnapshotIdentity} a
- * @param {SnapshotIdentity} b
- */
-function identitiesAgree(a, b) {
-  if (a.date !== b.date) return false;
-  if (a.engineVersion && b.engineVersion && a.engineVersion !== b.engineVersion) return false;
-  if (a.buildCommit && b.buildCommit && a.buildCommit !== b.buildCommit) return false;
-  if (a.computedAt && b.computedAt && a.computedAt !== b.computedAt) return false;
-  return true;
-}
-
-/**
- * Classify one paired observation of /today and /health.
+ * Classify paired /today and /health observations against expected.
+ * Evaluate each endpoint vs expected first; transient expected-vs-older disagreement retries.
  * @param {SnapshotIdentity} expected
  * @param {SnapshotIdentity} todayIdentity
  * @param {SnapshotIdentity} healthIdentity
  * @returns {AttemptClass}
  */
 export function classifyObservation(expected, todayIdentity, healthIdentity) {
-  if (!identitiesAgree(todayIdentity, healthIdentity)) {
-    return 'endpoint_disagreement';
-  }
-
   const todayCmp = compareIdentities(expected, todayIdentity);
   const healthCmp = compareIdentities(expected, healthIdentity);
 
   if (todayCmp === 'match' && healthCmp === 'match') {
     return 'match';
   }
-  if (todayCmp === 'stale_previous' || healthCmp === 'stale_previous') {
-    // Prefer retry only when neither side is an unexpected newer/conflict.
-    if (todayCmp === 'unexpected_newer_or_conflict' || healthCmp === 'unexpected_newer_or_conflict') {
-      return 'unexpected_newer_or_conflict';
-    }
-    return 'stale_previous';
+
+  if (
+    todayCmp === 'unexpected_newer_or_conflict' ||
+    healthCmp === 'unexpected_newer_or_conflict'
+  ) {
+    return 'unexpected_newer_or_conflict';
   }
-  return 'unexpected_newer_or_conflict';
+
+  // Remaining cases are combinations of match/stale_previous — retryable lag.
+  return 'stale_previous';
 }
 
 /**
  * @param {string} body
- * @returns {{ ok: true, data: unknown } | { ok: false, reason: string }}
  */
 export function parseJsonBody(body) {
   try {
@@ -336,6 +424,78 @@ export function parseJsonBody(body) {
 }
 
 /**
+ * Best-effort redaction of known secret patterns. Not a guarantee for arbitrary secrets.
+ * @param {string} text
+ */
+export function redactSecrets(text) {
+  return String(text)
+    .replace(/x-ghostregime-cron\s*[:=]\s*\S+/gi, 'x-ghostregime-cron: [REDACTED]')
+    .replace(/cron_secret=[^&\s]+/gi, 'cron_secret=[REDACTED]')
+    .replace(/GHOSTREGIME_CRON_SECRET\s*[:=]\s*\S+/gi, 'GHOSTREGIME_CRON_SECRET=[REDACTED]')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/SYNTHETIC_SECRET_[A-Za-z0-9_-]+/g, '[REDACTED]');
+}
+
+/**
+ * Allowlisted diagnostic object for logs/summaries/JSON artifacts.
+ * @param {VerificationOutcome} outcome
+ * @param {object} [extra]
+ */
+export function toAllowlistedDiagnostic(outcome, extra = {}) {
+  return {
+    ok: outcome.ok,
+    classification: outcome.classification,
+    reason: redactSecrets(outcome.reason),
+    attempts: outcome.attempts,
+    elapsedMs: outcome.elapsedMs,
+    expectedDate: outcome.expectedDate,
+    observedTodayDate: outcome.observedTodayDate,
+    observedHealthDate: outcome.observedHealthDate,
+    freshnessStatus: outcome.freshnessStatus,
+    expected: outcome.expected
+      ? {
+          date: outcome.expected.date,
+          engineVersion: outcome.expected.engineVersion,
+          buildCommit: outcome.expected.buildCommit,
+          computedAt: outcome.expected.computedAt,
+        }
+      : null,
+    refreshOutcome: extra.refreshOutcome ?? null,
+    providerRoutingSummary: extra.providerRoutingSummary ?? null,
+    marketstackUsed: extra.marketstackUsed ?? null,
+  };
+}
+
+/**
+ * @param {VerificationOutcome} outcome
+ * @param {object} [extra]
+ */
+export function formatVerificationSummary(outcome, extra = {}) {
+  const diag = toAllowlistedDiagnostic(outcome, extra);
+  const lines = [];
+  lines.push('## Publication verification');
+  lines.push('');
+  lines.push(`- **Final verification outcome**: \`${diag.classification}\``);
+  lines.push(`- **Refresh outcome**: \`${diag.refreshOutcome || '—'}\``);
+  lines.push(`- **Expected snapshot date**: \`${diag.expectedDate || '—'}\``);
+  lines.push(`- **Observed today date**: \`${diag.observedTodayDate || '—'}\``);
+  lines.push(`- **Observed health date**: \`${diag.observedHealthDate || '—'}\``);
+  lines.push(`- **Verification attempts**: \`${diag.attempts}\``);
+  lines.push(`- **Elapsed verification time**: \`${diag.elapsedMs}ms\``);
+  lines.push(`- **Freshness status**: \`${diag.freshnessStatus || '—'}\``);
+  if (diag.providerRoutingSummary) {
+    lines.push(`- **Provider routing**: ${diag.providerRoutingSummary}`);
+  }
+  if (diag.marketstackUsed != null) {
+    lines.push(`- **Marketstack used**: \`${diag.marketstackUsed}\``);
+  }
+  if (!diag.ok) {
+    lines.push(`- **Failure reason**: ${diag.reason}`);
+  }
+  return lines.join('\n');
+}
+
+/**
  * @typedef {object} VerifyDeps
  * @property {(url: string, init?: RequestInit) => Promise<Response>} [fetchImpl]
  * @property {(ms: number) => Promise<void>} [sleep]
@@ -343,9 +503,7 @@ export function parseJsonBody(body) {
  */
 
 /**
- * Bounded public read-after-write verification.
- * Never issues an authenticated refresh.
- *
+ * Bounded public read-after-write verification with a hard overall deadline.
  * @param {object} options
  * @param {unknown} options.refreshData
  * @param {string} options.todayUrl
@@ -356,38 +514,42 @@ export function parseJsonBody(body) {
  * @returns {Promise<VerificationOutcome>}
  */
 export async function verifyPublication(options) {
-  const maxMs = options.maxMs ?? DEFAULT_MAX_MS;
-  const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
   const fetchImpl = options.deps?.fetchImpl ?? globalThis.fetch;
   const sleep =
     options.deps?.sleep ??
     ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const now = options.deps?.now ?? Date.now;
+  const now = options.deps?.now ?? (() => Date.now());
 
   const started = now();
+  const timing = validateTimingArgs(
+    options.maxMs ?? DEFAULT_MAX_MS,
+    options.intervalMs ?? DEFAULT_INTERVAL_MS
+  );
+  if (!timing.ok) {
+    return baseFailure({
+      classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
+      reason: timing.reason,
+      attempts: 0,
+      started,
+      now,
+    });
+  }
+
+  const { maxMs, intervalMs } = timing;
+  const deadline = started + maxMs;
+
   const extracted = extractExpectedIdentity(options.refreshData);
   if (!extracted.ok) {
-    return {
-      ok: false,
+    return baseFailure({
       classification: extracted.classification,
       reason: extracted.reason,
       attempts: 0,
-      elapsedMs: Math.max(0, now() - started),
-      expectedDate: null,
-      observedTodayDate: null,
-      observedHealthDate: null,
-      freshnessStatus: null,
-      expected: null,
-      lastToday: null,
-      lastHealth: null,
-    };
+      started,
+      now,
+    });
   }
 
   const expected = extracted.identity;
-  /** @type {unknown} */
-  let lastToday = null;
-  /** @type {unknown} */
-  let lastHealth = null;
   /** @type {string | null} */
   let observedTodayDate = null;
   /** @type {string | null} */
@@ -399,18 +561,65 @@ export async function verifyPublication(options) {
   let lastReason = 'Verification did not observe expected snapshot';
 
   while (true) {
+    const remainingBeforeAttempt = deadline - now();
+    if (remainingBeforeAttempt <= 0) {
+      return timeoutFailure({
+        attempts,
+        started,
+        now,
+        deadline,
+        expected,
+        observedTodayDate,
+        observedHealthDate,
+        freshnessStatus,
+        lastReason,
+      });
+    }
+
     attempts += 1;
     const cb = now();
     const todayUrl = appendCacheBust(options.todayUrl, cb);
     const healthUrl = appendCacheBust(options.healthUrl, cb);
 
-    const todayResult = await readEndpoint(fetchImpl, todayUrl, 'today');
-    const healthResult = await readEndpoint(fetchImpl, healthUrl, 'health');
+    const todayResult = await readEndpoint(fetchImpl, todayUrl, 'today', deadline, now);
+    if (now() > deadline) {
+      return timeoutFailure({
+        attempts,
+        started,
+        now,
+        deadline,
+        expected,
+        observedTodayDate,
+        observedHealthDate,
+        freshnessStatus,
+        lastReason: todayResult.ok
+          ? lastReason
+          : todayResult.reason || 'today request exceeded deadline',
+      });
+    }
+
+    const healthResult = await readEndpoint(fetchImpl, healthUrl, 'health', deadline, now);
+    if (now() > deadline) {
+      return timeoutFailure({
+        attempts,
+        started,
+        now,
+        deadline,
+        expected,
+        observedTodayDate,
+        observedHealthDate,
+        freshnessStatus,
+        lastReason: healthResult.ok
+          ? lastReason
+          : healthResult.reason || 'health request exceeded deadline',
+      });
+    }
 
     if (!todayResult.ok) {
-      lastReason = todayResult.reason;
-      if (todayResult.fatal) {
-        return finalizeFailure({
+      if (todayResult.retryable) {
+        lastReason = todayResult.reason;
+      } else {
+        return baseFailure({
           classification: todayResult.classification,
           reason: todayResult.reason,
           attempts,
@@ -420,15 +629,36 @@ export async function verifyPublication(options) {
           observedTodayDate,
           observedHealthDate,
           freshnessStatus,
-          lastToday,
-          lastHealth,
+        });
+      }
+    } else if (!healthResult.ok) {
+      if (healthResult.retryable) {
+        lastReason = healthResult.reason;
+        const todayIdentityEarly = extractTodayIdentity(todayResult.data);
+        if (todayIdentityEarly.ok) {
+          observedTodayDate = todayIdentityEarly.identity.date;
+        }
+      } else {
+        const todayIdentityEarly = extractTodayIdentity(todayResult.data);
+        if (todayIdentityEarly.ok) {
+          observedTodayDate = todayIdentityEarly.identity.date;
+        }
+        return baseFailure({
+          classification: healthResult.classification,
+          reason: healthResult.reason,
+          attempts,
+          started,
+          now,
+          expected,
+          observedTodayDate,
+          observedHealthDate,
+          freshnessStatus,
         });
       }
     } else {
-      lastToday = todayResult.data;
       const todayIdentity = extractTodayIdentity(todayResult.data);
       if (!todayIdentity.ok) {
-        return finalizeFailure({
+        return baseFailure({
           classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
           reason: todayIdentity.reason,
           attempts,
@@ -438,122 +668,103 @@ export async function verifyPublication(options) {
           observedTodayDate,
           observedHealthDate,
           freshnessStatus,
-          lastToday,
-          lastHealth,
         });
       }
       observedTodayDate = todayIdentity.identity.date;
 
-      if (!healthResult.ok) {
-        lastReason = healthResult.reason;
-        if (healthResult.fatal) {
-          return finalizeFailure({
-            classification: healthResult.classification,
-            reason: healthResult.reason,
-            attempts,
-            started,
-            now,
-            expected,
-            observedTodayDate,
-            observedHealthDate,
-            freshnessStatus,
-            lastToday,
-            lastHealth,
-          });
-        }
-      } else {
-        lastHealth = healthResult.data;
-        const healthIdentity = extractHealthIdentity(healthResult.data);
-        if (!healthIdentity.ok) {
-          return finalizeFailure({
-            classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
-            reason: healthIdentity.reason,
-            attempts,
-            started,
-            now,
-            expected,
-            observedTodayDate,
-            observedHealthDate,
-            freshnessStatus,
-            lastToday,
-            lastHealth,
-          });
-        }
-        observedHealthDate = healthIdentity.identity.date;
-        freshnessStatus = healthIdentity.freshnessStatus;
-
-        const attemptClass = classifyObservation(
+      const healthIdentity = extractHealthIdentity(healthResult.data);
+      if (!healthIdentity.ok) {
+        return baseFailure({
+          classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
+          reason: healthIdentity.reason,
+          attempts,
+          started,
+          now,
           expected,
-          todayIdentity.identity,
-          healthIdentity.identity
-        );
+          observedTodayDate,
+          observedHealthDate,
+          freshnessStatus,
+        });
+      }
+      observedHealthDate = healthIdentity.identity.date;
+      freshnessStatus = healthIdentity.freshnessStatus;
 
-        if (attemptClass === 'match') {
-          return {
-            ok: true,
-            classification: successClassificationForRefreshOutcome(extracted.refreshOutcome),
-            reason: 'Public /today and /health agree with expected persisted snapshot',
-            attempts,
-            elapsedMs: Math.max(0, now() - started),
-            expectedDate: expected.date,
-            observedTodayDate,
-            observedHealthDate,
-            freshnessStatus,
-            expected,
-            lastToday,
-            lastHealth,
-          };
-        }
+      const attemptClass = classifyObservation(
+        expected,
+        todayIdentity.identity,
+        healthIdentity.identity
+      );
 
-        if (attemptClass === 'stale_previous') {
-          lastReason = `Observed previous snapshot (today=${observedTodayDate}, health=${observedHealthDate}); waiting for expected ${expected.date}`;
-        } else if (attemptClass === 'endpoint_disagreement') {
-          // Hard failure — do not treat as success; do not keep retrying forever.
-          return finalizeFailure({
-            classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
-            reason: `Public endpoints disagree (today=${observedTodayDate}, health=${observedHealthDate})`,
+      if (attemptClass === 'match') {
+        if (now() > deadline) {
+          return timeoutFailure({
             attempts,
             started,
             now,
+            deadline,
             expected,
             observedTodayDate,
             observedHealthDate,
             freshnessStatus,
-            lastToday,
-            lastHealth,
-          });
-        } else {
-          return finalizeFailure({
-            classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
-            reason: `Unexpected public snapshot identity (today=${formatIdentity(todayIdentity.identity)}; health=${formatIdentity(healthIdentity.identity)}; expected=${formatIdentity(expected)})`,
-            attempts,
-            started,
-            now,
-            expected,
-            observedTodayDate,
-            observedHealthDate,
-            freshnessStatus,
-            lastToday,
-            lastHealth,
+            lastReason: 'Matching response completed after verification deadline',
           });
         }
+        return {
+          ok: true,
+          classification: successClassificationForRefreshOutcome(extracted.refreshOutcome),
+          reason: 'Public /today and /health agree with expected persisted snapshot',
+          attempts,
+          elapsedMs: Math.max(0, now() - started),
+          expectedDate: expected.date,
+          observedTodayDate,
+          observedHealthDate,
+          freshnessStatus,
+          expected,
+        };
+      }
+
+      if (attemptClass === 'stale_previous') {
+        lastReason = `Observed previous or lagging snapshot (today=${observedTodayDate}, health=${observedHealthDate}); waiting for expected ${expected.date}`;
+      } else {
+        return baseFailure({
+          classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+          reason: `Unexpected public snapshot identity (today=${formatIdentity(todayIdentity.identity)}; health=${formatIdentity(healthIdentity.identity)}; expected=${formatIdentity(expected)})`,
+          attempts,
+          started,
+          now,
+          expected,
+          observedTodayDate,
+          observedHealthDate,
+          freshnessStatus,
+        });
       }
     }
 
-    const elapsed = now() - started;
-    if (elapsed + intervalMs > maxMs) {
-      return finalizeFailure({
-        classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
-        reason: `Verification timed out after ${elapsed}ms (${attempts} attempts): ${lastReason}`,
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      return timeoutFailure({
         attempts,
         started,
         now,
+        deadline,
         expected,
         observedTodayDate,
         observedHealthDate,
         freshnessStatus,
-        lastToday,
-        lastHealth,
+        lastReason,
+      });
+    }
+    if (intervalMs > remaining) {
+      return timeoutFailure({
+        attempts,
+        started,
+        now,
+        deadline,
+        expected,
+        observedTodayDate,
+        observedHealthDate,
+        freshnessStatus,
+        lastReason: `${lastReason}; retry interval ${intervalMs}ms exceeds remaining ${remaining}ms`,
       });
     }
     await sleep(intervalMs);
@@ -564,7 +775,7 @@ export async function verifyPublication(options) {
  * @param {object} args
  * @returns {VerificationOutcome}
  */
-function finalizeFailure(args) {
+function baseFailure(args) {
   return {
     ok: false,
     classification: args.classification,
@@ -572,20 +783,37 @@ function finalizeFailure(args) {
     attempts: args.attempts,
     elapsedMs: Math.max(0, args.now() - args.started),
     expectedDate: args.expected?.date ?? null,
+    observedTodayDate: args.observedTodayDate ?? null,
+    observedHealthDate: args.observedHealthDate ?? null,
+    freshnessStatus: args.freshnessStatus ?? null,
+    expected: args.expected ?? null,
+  };
+}
+
+/**
+ * @param {object} args
+ * @returns {VerificationOutcome}
+ */
+function timeoutFailure(args) {
+  const elapsed = Math.max(0, args.now() - args.started);
+  return baseFailure({
+    classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+    reason: `Verification timed out after ${elapsed}ms (${args.attempts} attempts): ${args.lastReason}`,
+    attempts: args.attempts,
+    started: args.started,
+    now: args.now,
+    expected: args.expected,
     observedTodayDate: args.observedTodayDate,
     observedHealthDate: args.observedHealthDate,
     freshnessStatus: args.freshnessStatus,
-    expected: args.expected,
-    lastToday: args.lastToday,
-    lastHealth: args.lastHealth,
-  };
+  });
 }
 
 /**
  * @param {SnapshotIdentity} identity
  */
 function formatIdentity(identity) {
-  return `date=${identity.date}; engine=${identity.engineVersion || '—'}; commit=${identity.buildCommit || '—'}; computedAt=${identity.computedAt || '—'}`;
+  return `date=${identity.date}; engine=${identity.engineVersion}; commit=${identity.buildCommit}; computedAt=${identity.computedAt}`;
 }
 
 /**
@@ -601,89 +829,113 @@ function appendCacheBust(url, cb) {
  * @param {(url: string, init?: RequestInit) => Promise<Response>} fetchImpl
  * @param {string} url
  * @param {'today'|'health'} label
+ * @param {number} deadline
+ * @param {() => number} now
  */
-async function readEndpoint(fetchImpl, url, label) {
-  let response;
-  try {
-    response = await fetchImpl(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-  } catch (err) {
+async function readEndpoint(fetchImpl, url, label, deadline, now) {
+  const remaining = deadline - now();
+  if (remaining <= 0) {
     return {
       ok: false,
-      fatal: false,
+      retryable: false,
+      classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+      reason: `/${label} skipped: verification deadline reached`,
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), remaining);
+
+  try {
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+
+    const bodyRemaining = deadline - now();
+    if (bodyRemaining <= 0) {
+      return {
+        ok: false,
+        retryable: false,
+        classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+        reason: `/${label} response body exceeded verification deadline`,
+      };
+    }
+
+    const text = await readTextWithDeadline(response, bodyRemaining, controller);
+    if (now() > deadline) {
+      return {
+        ok: false,
+        retryable: false,
+        classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+        reason: `/${label} response completed after verification deadline`,
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        retryable: false,
+        classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+        reason: `/${label} HTTP ${response.status}`,
+      };
+    }
+
+    const parsed = parseJsonBody(text);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        retryable: false,
+        classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
+        reason: `/${label} ${parsed.reason}`,
+      };
+    }
+
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    const aborted =
+      (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') ||
+      controller.signal.aborted;
+    if (aborted || now() > deadline) {
+      return {
+        ok: false,
+        retryable: false,
+        classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+        reason: `/${label} aborted at verification deadline`,
+      };
+    }
+    return {
+      ok: false,
+      retryable: true,
       classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
       reason: `/${label} fetch failed: ${err instanceof Error ? err.message : String(err)}`,
     };
+  } finally {
+    clearTimeout(timer);
   }
-
-  const text = await response.text();
-  if (!response.ok) {
-    return {
-      ok: false,
-      // Non-2xx is a hard failure for publication verification.
-      fatal: true,
-      classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
-      reason: `/${label} HTTP ${response.status}`,
-    };
-  }
-
-  const parsed = parseJsonBody(text);
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      fatal: true,
-      classification: OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE,
-      reason: `/${label} ${parsed.reason}`,
-    };
-  }
-
-  return { ok: true, data: parsed.data };
 }
 
 /**
- * Redact anything that looks like a secret from free-form text before logging.
- * @param {string} text
+ * @param {Response} response
+ * @param {number} remainingMs
+ * @param {AbortController} controller
  */
-export function redactSecrets(text) {
-  return String(text)
-    .replace(/x-ghostregime-cron\s*[:=]\s*\S+/gi, 'x-ghostregime-cron: [REDACTED]')
-    .replace(/cron_secret=[^&\s]+/gi, 'cron_secret=[REDACTED]')
-    .replace(/GHOSTREGIME_CRON_SECRET\s*[:=]\s*\S+/gi, 'GHOSTREGIME_CRON_SECRET=[REDACTED]')
-    .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
-}
-
-/**
- * Build Markdown lines for GitHub Actions step summary.
- * @param {VerificationOutcome} outcome
- * @param {object} [extra]
- * @param {string | null} [extra.refreshOutcome]
- * @param {string | null} [extra.providerRoutingSummary]
- * @param {string | null} [extra.marketstackUsed]
- */
-export function formatVerificationSummary(outcome, extra = {}) {
-  const lines = [];
-  lines.push('## Publication verification');
-  lines.push('');
-  lines.push(`- **Final verification outcome**: \`${outcome.classification}\``);
-  lines.push(`- **Refresh outcome**: \`${extra.refreshOutcome || '—'}\``);
-  lines.push(`- **Expected snapshot date**: \`${outcome.expectedDate || '—'}\``);
-  lines.push(`- **Observed today date**: \`${outcome.observedTodayDate || '—'}\``);
-  lines.push(`- **Observed health date**: \`${outcome.observedHealthDate || '—'}\``);
-  lines.push(`- **Verification attempts**: \`${outcome.attempts}\``);
-  lines.push(`- **Elapsed verification time**: \`${outcome.elapsedMs}ms\``);
-  lines.push(`- **Freshness status**: \`${outcome.freshnessStatus || '—'}\``);
-  if (extra.providerRoutingSummary) {
-    lines.push(`- **Provider routing**: ${extra.providerRoutingSummary}`);
+async function readTextWithDeadline(response, remainingMs, controller) {
+  let timer;
+  try {
+    return await Promise.race([
+      response.text(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new DOMException('Body read deadline exceeded', 'AbortError'));
+        }, remainingMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (extra.marketstackUsed != null) {
-    lines.push(`- **Marketstack used**: \`${extra.marketstackUsed}\``);
-  }
-  if (!outcome.ok) {
-    lines.push(`- **Failure reason**: ${redactSecrets(outcome.reason)}`);
-  }
-  return lines.join('\n');
 }
 
 function printUsage() {
@@ -695,15 +947,23 @@ function printUsage() {
 /**
  * CLI entry for GitHub Actions.
  * @param {string[]} argv
+ * @param {object} [runtime]
  */
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), runtime = {}) {
+  const writeStdout = runtime.stdoutWrite || ((s) => process.stdout.write(s));
+  const writeStderr = runtime.stderrWrite || ((s) => process.stderr.write(s));
+  const env = runtime.env || process.env;
+  const exit = runtime.exit || ((code) => {
+    process.exitCode = code;
+  });
+
   /** @type {Record<string, string>} */
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (!key.startsWith('--')) continue;
     const value = argv[i + 1];
-    if (!value || value.startsWith('--')) {
+    if (value === undefined || value.startsWith('--')) {
       args[key.slice(2)] = 'true';
       continue;
     }
@@ -713,7 +973,8 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (!args['refresh-json'] || !args['today-url'] || !args['health-url']) {
     printUsage();
-    process.exit(2);
+    exit(2);
+    return;
   }
 
   const fs = await import('node:fs');
@@ -721,19 +982,30 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     refreshData = JSON.parse(fs.readFileSync(args['refresh-json'], 'utf8'));
   } catch (err) {
-    process.stderr.write(
-      `Failed to read refresh JSON: ${err instanceof Error ? err.message : String(err)}\n`
+    writeStderr(
+      `Failed to read refresh JSON: ${redactSecrets(err instanceof Error ? err.message : String(err))}\n`
     );
-    process.exit(1);
+    exit(1);
+    return;
   }
 
-  const outcome = await verifyPublication({
-    refreshData,
-    todayUrl: args['today-url'],
-    healthUrl: args['health-url'],
-    maxMs: args['max-ms'] ? Number(args['max-ms']) : DEFAULT_MAX_MS,
-    intervalMs: args['interval-ms'] ? Number(args['interval-ms']) : DEFAULT_INTERVAL_MS,
-  });
+  let outcome;
+  try {
+    outcome = await verifyPublication({
+      refreshData,
+      todayUrl: args['today-url'],
+      healthUrl: args['health-url'],
+      maxMs: args['max-ms'] ? Number(args['max-ms']) : DEFAULT_MAX_MS,
+      intervalMs: args['interval-ms'] ? Number(args['interval-ms']) : DEFAULT_INTERVAL_MS,
+      deps: runtime.deps,
+    });
+  } catch (err) {
+    writeStderr(
+      `::error::Verifier exception: ${redactSecrets(err instanceof Error ? err.message : String(err))}\n`
+    );
+    exit(1);
+    return;
+  }
 
   const serveMetadata = isPlainObject(refreshData.serve_metadata)
     ? refreshData.serve_metadata
@@ -741,51 +1013,59 @@ export async function main(argv = process.argv.slice(2)) {
   const refreshOutcome = serveMetadata
     ? asNonEmptyString(serveMetadata.refresh_outcome)
     : null;
-  const routing = serveMetadata && isPlainObject(serveMetadata.etf_provider_routing)
-    ? serveMetadata.etf_provider_routing
-    : null;
-  const marketstackUsed =
-    routing && typeof routing.marketstack_used === 'boolean'
-      ? routing.marketstack_used
-        ? 'yes'
-        : 'no'
-      : refreshOutcome === 'scheduled_served_persisted_no_fetch'
-        ? 'n/a (no fetch)'
-        : null;
-  const providerRoutingSummary = routing
-    ? `marketstack=${routing.marketstack_used ? 'yes' : 'no'}; yahoo_etf=${routing.yahoo_etf_fallback_used ? 'yes' : 'no'}`
-    : refreshOutcome === 'scheduled_served_persisted_no_fetch'
-      ? 'No market fetch this run'
+  const routing =
+    serveMetadata && isPlainObject(serveMetadata.etf_provider_routing)
+      ? serveMetadata.etf_provider_routing
       : null;
 
+  let marketstackUsed = null;
+  let providerRoutingSummary = null;
+  if (refreshOutcome === 'scheduled_served_persisted_no_fetch') {
+    marketstackUsed = 'n/a (no fetch)';
+    providerRoutingSummary = 'No market fetch this run';
+  } else if (routing && typeof routing.marketstack_used === 'boolean') {
+    marketstackUsed = routing.marketstack_used ? 'yes' : 'no';
+    providerRoutingSummary = `marketstack=${routing.marketstack_used ? 'yes' : 'no'}; yahoo_etf=${routing.yahoo_etf_fallback_used ? 'yes' : 'no'}`;
+  }
+
+  const diagnostic = toAllowlistedDiagnostic(outcome, {
+    refreshOutcome,
+    providerRoutingSummary,
+    marketstackUsed,
+  });
   const summary = formatVerificationSummary(outcome, {
     refreshOutcome,
     providerRoutingSummary,
     marketstackUsed,
   });
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`, 'utf8');
+
+  if (env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${summary}\n`, 'utf8');
   }
 
   if (args['summary-json']) {
-    fs.writeFileSync(args['summary-json'], `${JSON.stringify(outcome, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(args['summary-json'], `${JSON.stringify(diagnostic, null, 2)}\n`, 'utf8');
   }
 
-  process.stdout.write(`${JSON.stringify(outcome)}\n`);
+  writeStdout(`${JSON.stringify(diagnostic)}\n`);
   if (!outcome.ok) {
-    process.stderr.write(`::error::${redactSecrets(outcome.reason)}\n`);
-    process.exit(1);
+    writeStderr(`::error::${diagnostic.reason}\n`);
+    exit(1);
+    return;
   }
+  exit(0);
 }
 
 const isDirect =
-  process.argv[1] &&
+  typeof process.argv[1] === 'string' &&
   (process.argv[1].endsWith('verify-publication.mjs') ||
     process.argv[1].endsWith('verify-publication.js'));
 
 if (isDirect) {
   main().catch((err) => {
-    process.stderr.write(`${err instanceof Error ? err.stack || err.message : String(err)}\n`);
-    process.exit(1);
+    process.stderr.write(
+      `::error::${redactSecrets(err instanceof Error ? err.message : String(err))}\n`
+    );
+    process.exitCode = 1;
   });
 }

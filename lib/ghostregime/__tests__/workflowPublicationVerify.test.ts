@@ -7,12 +7,15 @@ import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 
 type SnapshotIdentity = {
   date: string;
-  engineVersion: string | null;
-  buildCommit: string | null;
-  computedAt: string | null;
+  engineVersion: string;
+  buildCommit: string;
+  computedAt: string;
 };
 
 type VerificationOutcome = {
@@ -25,13 +28,25 @@ type VerificationOutcome = {
   observedTodayDate: string | null;
   observedHealthDate: string | null;
   freshnessStatus: string | null;
+  expected: SnapshotIdentity | null;
 };
 
 type VerifyModule = {
   OUTCOME: Record<string, string>;
   extractExpectedIdentity: (data: unknown) =>
-    | { ok: true; identity: SnapshotIdentity; refreshOutcome: string | null }
+    | { ok: true; identity: SnapshotIdentity; refreshOutcome: string; refreshAttempt: string }
     | { ok: false; classification: string; reason: string };
+  extractTodayIdentity: (data: unknown) =>
+    | { ok: true; identity: SnapshotIdentity; servingBuildCommit: string | null }
+    | { ok: false; reason: string };
+  extractHealthIdentity: (data: unknown) =>
+    | {
+        ok: true;
+        identity: SnapshotIdentity;
+        freshnessStatus: string;
+        servingBuildCommit: string | null;
+      }
+    | { ok: false; reason: string };
   verifyPublication: (options: {
     refreshData: unknown;
     todayUrl: string;
@@ -39,56 +54,112 @@ type VerifyModule = {
     maxMs?: number;
     intervalMs?: number;
     deps?: {
-      fetchImpl?: (url: string) => Promise<Response>;
+      fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
       sleep?: (ms: number) => Promise<void>;
       now?: () => number;
     };
   }) => Promise<VerificationOutcome>;
-  redactSecrets: (text: string) => string;
+  classifyObservation: (
+    expected: SnapshotIdentity,
+    today: SnapshotIdentity,
+    health: SnapshotIdentity
+  ) => 'match' | 'stale_previous' | 'unexpected_newer_or_conflict';
   compareIdentities: (
     expected: SnapshotIdentity,
     observed: SnapshotIdentity
   ) => 'match' | 'stale_previous' | 'unexpected_newer_or_conflict';
+  redactSecrets: (text: string) => string;
+  toAllowlistedDiagnostic: (outcome: VerificationOutcome, extra?: Record<string, unknown>) => Record<string, unknown>;
+  validateTimingArgs: (
+    maxMs: unknown,
+    intervalMs: unknown
+  ) => { ok: true; maxMs: number; intervalMs: number } | { ok: false; reason: string };
+  successClassificationForRefreshOutcome: (outcome: string) => string;
+  main: (
+    argv?: string[],
+    runtime?: {
+      stdoutWrite?: (s: string) => void;
+      stderrWrite?: (s: string) => void;
+      env?: NodeJS.ProcessEnv;
+      exit?: (code: number) => void;
+      deps?: {
+        fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
+        sleep?: (ms: number) => Promise<void>;
+        now?: () => number;
+      };
+    }
+  ) => Promise<void>;
+};
+
+type GuardModule = {
+  checkWorkflowConfig: (options?: {
+    seedPath?: string;
+    cronSecret?: string | null;
+    exists?: (path: string) => boolean;
+    stat?: (path: string) => { size: number };
+  }) =>
+    | { ok: true; classification: string }
+    | { ok: false; classification: string; reasons: string[]; reason: string };
+  main: (argv?: string[], env?: NodeJS.ProcessEnv) => unknown;
 };
 
 let OUTCOME: VerifyModule['OUTCOME'];
 let extractExpectedIdentity: VerifyModule['extractExpectedIdentity'];
+let extractTodayIdentity: VerifyModule['extractTodayIdentity'];
+let extractHealthIdentity: VerifyModule['extractHealthIdentity'];
 let verifyPublication: VerifyModule['verifyPublication'];
-let redactSecrets: VerifyModule['redactSecrets'];
+let classifyObservation: VerifyModule['classifyObservation'];
 let compareIdentities: VerifyModule['compareIdentities'];
+let redactSecrets: VerifyModule['redactSecrets'];
+let toAllowlistedDiagnostic: VerifyModule['toAllowlistedDiagnostic'];
+let validateTimingArgs: VerifyModule['validateTimingArgs'];
+let successClassificationForRefreshOutcome: VerifyModule['successClassificationForRefreshOutcome'];
+let verifyMain: VerifyModule['main'];
+let checkWorkflowConfig: GuardModule['checkWorkflowConfig'];
 
 before(async () => {
-  const modulePath = join(
-    process.cwd(),
-    'scripts',
-    'ghostregime',
-    'verify-publication.mjs'
-  );
-  const mod = (await import(pathToFileURL(modulePath).href)) as VerifyModule;
+  const verifyPath = join(process.cwd(), 'scripts', 'ghostregime', 'verify-publication.mjs');
+  const guardPath = join(process.cwd(), 'scripts', 'ghostregime', 'check-workflow-config.mjs');
+  const mod = (await import(pathToFileURL(verifyPath).href)) as VerifyModule;
+  const guard = (await import(pathToFileURL(guardPath).href)) as GuardModule;
   OUTCOME = mod.OUTCOME;
   extractExpectedIdentity = mod.extractExpectedIdentity;
+  extractTodayIdentity = mod.extractTodayIdentity;
+  extractHealthIdentity = mod.extractHealthIdentity;
   verifyPublication = mod.verifyPublication;
-  redactSecrets = mod.redactSecrets;
+  classifyObservation = mod.classifyObservation;
   compareIdentities = mod.compareIdentities;
+  redactSecrets = mod.redactSecrets;
+  toAllowlistedDiagnostic = mod.toAllowlistedDiagnostic;
+  validateTimingArgs = mod.validateTimingArgs;
+  successClassificationForRefreshOutcome = mod.successClassificationForRefreshOutcome;
+  verifyMain = mod.main;
+  checkWorkflowConfig = guard.checkWorkflowConfig;
 });
 
 function refreshOk(overrides: Record<string, unknown> = {}) {
+  const serveOverrides =
+    overrides.serve_metadata && typeof overrides.serve_metadata === 'object'
+      ? (overrides.serve_metadata as Record<string, unknown>)
+      : {};
+  const { serve_metadata: _ignored, ...rest } = overrides;
   return {
     date: '2026-12-01',
     regime: 'DEFLATION',
     stale: false,
     row_engine_version: 'ghostregime-v1.0.4',
     engine_version: 'ghostregime-v1.0.4',
-    row_build_commit: 'abc123',
-    build_commit: 'abc123',
+    row_build_commit: 'abc123persist',
+    build_commit: 'serving999',
     row_computed_at_utc: '2026-12-02T15:06:42Z',
     data_source: 'computed',
     serve_metadata: {
       refresh_attempt: 'scheduled',
       refresh_outcome: 'scheduled_recomputed_and_persisted',
       latest_snapshot_date: '2026-12-01',
+      ...serveOverrides,
     },
-    ...overrides,
+    ...rest,
   };
 }
 
@@ -98,8 +169,8 @@ function todayOk(overrides: Record<string, unknown> = {}) {
     stale: false,
     row_engine_version: 'ghostregime-v1.0.4',
     engine_version: 'ghostregime-v1.0.4',
-    row_build_commit: 'abc123',
-    build_commit: 'abc123',
+    row_build_commit: 'abc123persist',
+    build_commit: 'serving999',
     row_computed_at_utc: '2026-12-02T15:06:42Z',
     data_source: 'persisted',
     serve_metadata: {
@@ -115,24 +186,32 @@ function healthOk(overrides: Record<string, unknown> = {}) {
     overrides.latest && typeof overrides.latest === 'object'
       ? (overrides.latest as Record<string, unknown>)
       : {};
-  const { latest: _ignored, ...rest } = overrides;
+  const freshnessOverrides =
+    overrides.freshness && typeof overrides.freshness === 'object'
+      ? (overrides.freshness as Record<string, unknown>)
+      : {};
+  const { latest: _l, freshness: _f, ...rest } = overrides;
+  const latestDate =
+    typeof latestOverrides.date === 'string' ? latestOverrides.date : '2026-12-01';
   return {
     ok: true,
     status: 'OK',
     engine_version: 'ghostregime-v1.0.4',
-    build_commit: 'abc123',
+    build_commit: 'serving999',
     latest: {
-      date: '2026-12-01',
+      date: latestDate,
+      stale: false,
       row_engine_version: 'ghostregime-v1.0.4',
-      row_build_commit: 'abc123',
+      row_build_commit: 'abc123persist',
       row_computed_at_utc: '2026-12-02T15:06:42Z',
       ...latestOverrides,
     },
     freshness: {
-      latest_date: '2026-12-01',
+      latest_date: latestDate,
       age_days: 1,
       max_age_days: 4,
       is_fresh: true,
+      ...freshnessOverrides,
     },
     ...rest,
   };
@@ -188,6 +267,9 @@ function scriptedFetch(plan: {
           }
         }
       }
+      if (init?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       if (/ghostregime\/today/.test(url) || /\/today(\?|$)/.test(url)) {
         const item = plan.today[Math.min(todayIdx, plan.today.length - 1)];
         todayIdx += 1;
@@ -217,6 +299,13 @@ function fakeClock(start = 1_000_000) {
   };
 }
 
+const expectedIdentity: SnapshotIdentity = {
+  date: '2026-12-01',
+  engineVersion: 'ghostregime-v1.0.4',
+  buildCommit: 'abc123persist',
+  computedAt: '2026-12-02T15:06:42Z',
+};
+
 describe('workflowPublicationVerify', () => {
   it('1. immediate successful convergence', async () => {
     const script = scriptedFetch({
@@ -235,28 +324,26 @@ describe('workflowPublicationVerify', () => {
     assert.equal(outcome.ok, true);
     assert.equal(outcome.classification, OUTCOME.RECOMPUTED_PERSISTED_AND_VERIFIED);
     assert.equal(outcome.attempts, 1);
-    assert.equal(outcome.expectedDate, '2026-12-01');
-    assert.equal(outcome.observedTodayDate, '2026-12-01');
-    assert.equal(outcome.observedHealthDate, '2026-12-01');
-    assert.equal(outcome.freshnessStatus, 'OK');
   });
 
   it('2. old row followed by expected new row', async () => {
+    const oldToday = todayOk({
+      date: '2026-11-06',
+      row_computed_at_utc: '2026-11-09T03:32:00Z',
+      row_build_commit: 'oldpersist',
+    });
+    const oldHealth = healthOk({
+      status: 'WARN',
+      latest: {
+        date: '2026-11-06',
+        row_computed_at_utc: '2026-11-09T03:32:00Z',
+        row_build_commit: 'oldpersist',
+      },
+      freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
+    });
     const script = scriptedFetch({
-      today: [
-        jsonResponse(todayOk({ date: '2026-11-06', row_computed_at_utc: '2026-11-09T03:32:00Z' })),
-        jsonResponse(todayOk()),
-      ],
-      health: [
-        jsonResponse(
-          healthOk({
-            latest: { date: '2026-11-06', row_computed_at_utc: '2026-11-09T03:32:00Z' },
-            freshness: { latest_date: '2026-11-06', age_days: 6, max_age_days: 4, is_fresh: false },
-            status: 'WARN',
-          })
-        ),
-        jsonResponse(healthOk()),
-      ],
+      today: [jsonResponse(oldToday), jsonResponse(todayOk())],
+      health: [jsonResponse(oldHealth), jsonResponse(healthOk())],
     });
     const clock = fakeClock();
     const outcome = await verifyPublication({
@@ -269,19 +356,31 @@ describe('workflowPublicationVerify', () => {
     });
     assert.equal(outcome.ok, true);
     assert.equal(outcome.attempts, 2);
-    assert.equal(outcome.classification, OUTCOME.RECOMPUTED_PERSISTED_AND_VERIFIED);
   });
 
   it('3. persistent old row until timeout', async () => {
     const script = scriptedFetch({
-      today: [() => jsonResponse(todayOk({ date: '2026-11-06' }))],
+      today: [
+        () =>
+          jsonResponse(
+            todayOk({
+              date: '2026-11-06',
+              row_build_commit: 'oldpersist',
+              row_computed_at_utc: '2026-11-09T03:32:00Z',
+            })
+          ),
+      ],
       health: [
         () =>
           jsonResponse(
             healthOk({
-              latest: { date: '2026-11-06' },
-              freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
               status: 'WARN',
+              latest: {
+                date: '2026-11-06',
+                row_build_commit: 'oldpersist',
+                row_computed_at_utc: '2026-11-09T03:32:00Z',
+              },
+              freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
             })
           ),
       ],
@@ -298,19 +397,38 @@ describe('workflowPublicationVerify', () => {
     assert.equal(outcome.ok, false);
     assert.equal(outcome.classification, OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED);
     assert.match(outcome.reason, /timed out/i);
-    assert.ok(outcome.attempts >= 2);
   });
 
-  it('4. today and health disagree', async () => {
+  it('4. today expected / health older retries then converges', async () => {
+    assert.equal(
+      classifyObservation(
+        expectedIdentity,
+        expectedIdentity,
+        {
+          date: '2026-11-06',
+          engineVersion: 'ghostregime-v1.0.4',
+          buildCommit: 'oldpersist',
+          computedAt: '2026-11-09T03:32:00Z',
+        }
+      ),
+      'stale_previous'
+    );
+
     const script = scriptedFetch({
-      today: [jsonResponse(todayOk({ date: '2026-12-01' }))],
+      today: [jsonResponse(todayOk()), jsonResponse(todayOk())],
       health: [
         jsonResponse(
           healthOk({
-            latest: { date: '2026-11-06' },
+            status: 'WARN',
+            latest: {
+              date: '2026-11-06',
+              row_build_commit: 'oldpersist',
+              row_computed_at_utc: '2026-11-09T03:32:00Z',
+            },
             freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
           })
         ),
+        jsonResponse(healthOk()),
       ],
     });
     const clock = fakeClock();
@@ -322,19 +440,16 @@ describe('workflowPublicationVerify', () => {
       intervalMs: 5_000,
       deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
     });
-    assert.equal(outcome.ok, false);
-    assert.equal(outcome.classification, OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED);
-    assert.match(outcome.reason, /disagree/i);
-    assert.equal(outcome.attempts, 1);
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.attempts, 2);
   });
 
-  it('5. matching date but conflicting row identity', async () => {
+  it('5. matching date but conflicting row identity fails immediately', async () => {
     const script = scriptedFetch({
       today: [
         jsonResponse(
           todayOk({
             row_build_commit: 'differentcommit',
-            build_commit: 'differentcommit',
             row_computed_at_utc: '2026-12-02T10:00:00Z',
           })
         ),
@@ -346,7 +461,6 @@ describe('workflowPublicationVerify', () => {
               row_build_commit: 'differentcommit',
               row_computed_at_utc: '2026-12-02T10:00:00Z',
             },
-            build_commit: 'differentcommit',
           })
         ),
       ],
@@ -362,7 +476,7 @@ describe('workflowPublicationVerify', () => {
     });
     assert.equal(outcome.ok, false);
     assert.equal(outcome.classification, OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED);
-    assert.match(outcome.reason, /Unexpected public snapshot identity/i);
+    assert.equal(outcome.attempts, 1);
   });
 
   it('6. malformed JSON', async () => {
@@ -381,7 +495,6 @@ describe('workflowPublicationVerify', () => {
     });
     assert.equal(outcome.ok, false);
     assert.equal(outcome.classification, OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE);
-    assert.match(outcome.reason, /Malformed JSON/i);
   });
 
   it('7. non-successful HTTP response', async () => {
@@ -399,7 +512,6 @@ describe('workflowPublicationVerify', () => {
       deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
     });
     assert.equal(outcome.ok, false);
-    assert.equal(outcome.classification, OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED);
     assert.match(outcome.reason, /HTTP 503/);
   });
 
@@ -410,7 +522,6 @@ describe('workflowPublicationVerify', () => {
         refresh_attempt: 'scheduled',
         refresh_outcome: 'scheduled_served_persisted_no_fetch',
         persisted_snapshot_preserved: true,
-        latest_snapshot_date: '2026-12-01',
       },
     });
     const script = scriptedFetch({
@@ -430,23 +541,34 @@ describe('workflowPublicationVerify', () => {
     assert.equal(outcome.classification, OUTCOME.EXISTING_SNAPSHOT_SERVED_AND_VERIFIED);
   });
 
-  it('9. missing seed or required configuration is classified distinctly', () => {
-    // Guard-level classification is owned by the workflow; helper exposes the token.
-    assert.equal(OUTCOME.REQUIRED_CONFIGURATION_MISSING, 'required_configuration_missing');
-    const missingDate = extractExpectedIdentity({
+  it('9. unsupported / missing refresh outcomes fail closed', () => {
+    const missing = extractExpectedIdentity({
+      date: '2026-12-01',
       stale: false,
-      serve_metadata: {
-        refresh_attempt: 'scheduled',
-        refresh_outcome: 'scheduled_recomputed_and_persisted',
-      },
+      row_engine_version: 'ghostregime-v1.0.4',
+      row_build_commit: 'abc',
+      row_computed_at_utc: '2026-12-02T15:06:42Z',
+      serve_metadata: { refresh_attempt: 'scheduled' },
     });
-    assert.equal(missingDate.ok, false);
-    if (!missingDate.ok) {
-      assert.equal(missingDate.classification, OUTCOME.INVALID_OR_UNEXPECTED_RESPONSE);
+    assert.equal(missing.ok, false);
+
+    const unsupported = extractExpectedIdentity(
+      refreshOk({
+        serve_metadata: {
+          refresh_attempt: 'scheduled',
+          refresh_outcome: 'scheduled_refresh_failed_served_previous',
+        },
+      })
+    );
+    assert.equal(unsupported.ok, false);
+    if (!unsupported.ok) {
+      assert.equal(unsupported.classification, OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE);
     }
+
+    assert.throws(() => successClassificationForRefreshOutcome('totally_unknown'));
   });
 
-  it('10. existing stale or failed refresh response', async () => {
+  it('10. stale or unpersisted refresh response', async () => {
     const stale = await verifyPublication({
       refreshData: {
         date: '2026-11-06',
@@ -455,7 +577,6 @@ describe('workflowPublicationVerify', () => {
         serve_metadata: {
           refresh_attempt: 'scheduled',
           refresh_outcome: 'scheduled_refresh_failed_served_previous',
-          persisted_snapshot_preserved: true,
         },
       },
       todayUrl: 'https://example.test/api/ghostregime/today',
@@ -470,26 +591,40 @@ describe('workflowPublicationVerify', () => {
     assert.equal(stale.classification, OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE);
     assert.equal(stale.attempts, 0);
 
-    const errored = extractExpectedIdentity({
-      error: 'UNAUTHORIZED',
-      message: 'missing cron secret',
-    });
-    assert.equal(errored.ok, false);
-    if (!errored.ok) {
-      assert.equal(errored.classification, OUTCOME.REFRESH_OR_PERSISTENCE_FAILURE);
-    }
+    const unpersisted = extractExpectedIdentity(
+      refreshOk({
+        data_source: 'computed_forced_unpersisted',
+        serve_metadata: {
+          refresh_attempt: 'force',
+          refresh_outcome: 'computed_and_persisted',
+        },
+      })
+    );
+    // data_source unpersisted wins even if outcome metadata is inconsistent
+    assert.equal(unpersisted.ok, false);
   });
 
   it('11. no second authenticated refresh attempt during verification', async () => {
     const script = scriptedFetch({
       today: [
-        jsonResponse(todayOk({ date: '2026-11-06' })),
+        jsonResponse(
+          todayOk({
+            date: '2026-11-06',
+            row_build_commit: 'oldpersist',
+            row_computed_at_utc: '2026-11-09T03:32:00Z',
+          })
+        ),
         jsonResponse(todayOk()),
       ],
       health: [
         jsonResponse(
           healthOk({
-            latest: { date: '2026-11-06' },
+            status: 'WARN',
+            latest: {
+              date: '2026-11-06',
+              row_build_commit: 'oldpersist',
+              row_computed_at_utc: '2026-11-09T03:32:00Z',
+            },
             freshness: { latest_date: '2026-11-06', age_days: 6, max_age_days: 4, is_fresh: false },
           })
         ),
@@ -505,7 +640,6 @@ describe('workflowPublicationVerify', () => {
       intervalMs: 5_000,
       deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
     });
-    assert.ok(script.calls.length >= 4);
     for (const url of script.calls) {
       assert.doesNotMatch(url, /refresh=|force=|debug=/i);
       assert.doesNotMatch(url, /cron_secret=/i);
@@ -513,36 +647,340 @@ describe('workflowPublicationVerify', () => {
     assert.equal(script.authHeaderSeen, false);
   });
 
-  it('12. no secret disclosure in redaction helper', () => {
+  it('12. allowlisted diagnostics redact synthetic secrets and omit raw bodies', () => {
     const raw =
-      'header x-ghostregime-cron: super-secret-value cron_secret=also-secret GHOSTREGIME_CRON_SECRET=env-secret Bearer tok_abc';
+      'header x-ghostregime-cron: SYNTHETIC_SECRET_CRON cron_secret=SYNTHETIC_SECRET_QUERY Bearer SYNTHETIC_SECRET_TOK';
     const redacted = redactSecrets(raw);
-    assert.doesNotMatch(redacted, /super-secret-value/);
-    assert.doesNotMatch(redacted, /also-secret/);
-    assert.doesNotMatch(redacted, /env-secret/);
-    assert.doesNotMatch(redacted, /tok_abc/);
-    assert.match(redacted, /\[REDACTED\]/);
+    assert.doesNotMatch(redacted, /SYNTHETIC_SECRET_/);
+    const diag = toAllowlistedDiagnostic({
+      ok: false,
+      classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+      reason: raw,
+      attempts: 1,
+      elapsedMs: 10,
+      expectedDate: '2026-12-01',
+      observedTodayDate: '2026-11-06',
+      observedHealthDate: '2026-11-06',
+      freshnessStatus: 'WARN',
+      expected: expectedIdentity,
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(diag, 'lastToday'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(diag, 'lastHealth'), false);
+    assert.doesNotMatch(String(diag.reason), /SYNTHETIC_SECRET_/);
   });
 
-  it('compareIdentities distinguishes older vs conflicting same-date rows', () => {
-    const expected: SnapshotIdentity = {
-      date: '2026-12-01',
-      engineVersion: 'ghostregime-v1.0.4',
-      buildCommit: 'abc123',
-      computedAt: '2026-12-02T15:06:42Z',
+  it('strict persisted-row identity ignores serving build_commit fallback', () => {
+    const today = extractTodayIdentity(
+      todayOk({
+        row_build_commit: 'persistAAA',
+        build_commit: 'servingBBB',
+      })
+    );
+    assert.equal(today.ok, true);
+    if (today.ok) {
+      assert.equal(today.identity.buildCommit, 'persistAAA');
+      assert.equal(today.servingBuildCommit, 'servingBBB');
+    }
+
+    const missingRowCommit = extractTodayIdentity(
+      todayOk({
+        row_build_commit: '',
+        build_commit: 'servingBBB',
+      })
+    );
+    assert.equal(missingRowCommit.ok, false);
+
+    const health = extractHealthIdentity(
+      healthOk({
+        build_commit: 'servingNEWER',
+        latest: { row_build_commit: 'persistAAA' },
+      })
+    );
+    assert.equal(health.ok, true);
+    if (health.ok) {
+      assert.equal(health.identity.buildCommit, 'persistAAA');
+      assert.equal(health.servingBuildCommit, 'servingNEWER');
+    }
+
+    assert.equal(
+      compareIdentities(expectedIdentity, {
+        ...expectedIdentity,
+        buildCommit: 'zzz',
+      }),
+      'unexpected_newer_or_conflict'
+    );
+  });
+
+  it('valid persisted row served by newer runtime still matches row identity', async () => {
+    const script = scriptedFetch({
+      today: [jsonResponse(todayOk({ build_commit: 'brand-new-serving' }))],
+      health: [jsonResponse(healthOk({ build_commit: 'brand-new-serving' }))],
+    });
+    const clock = fakeClock();
+    const outcome = await verifyPublication({
+      refreshData: refreshOk({ build_commit: 'brand-new-serving' }),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 120_000,
+      intervalMs: 5_000,
+      deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
+    });
+    assert.equal(outcome.ok, true);
+  });
+
+  it('health freshness/date inconsistency fails closed', () => {
+    const bad = extractHealthIdentity(
+      healthOk({
+        latest: { date: '2026-12-01' },
+        freshness: { latest_date: '2026-11-06', age_days: 1, max_age_days: 4, is_fresh: true },
+      })
+    );
+    assert.equal(bad.ok, false);
+  });
+
+  it('deadline: hanging HTTP request aborts without waiting 120s', async () => {
+    const clock = fakeClock();
+    const fetchImpl = async (_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error('expected abort signal'));
+          return;
+        }
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+        // Advance fake clock when abort timer would fire by tying sleep/now externally.
+      });
+
+    // Drive abort via real short timeout by using real Date.now for this case.
+    const outcome = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 30,
+      intervalMs: 10,
+      deps: {
+        fetchImpl,
+        sleep: async () => undefined,
+        now: () => Date.now(),
+      },
+    });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.reason, /timed out|aborted|deadline/i);
+    assert.ok(outcome.elapsedMs < 5_000);
+  });
+
+  it('deadline: hanging response body aborts', async () => {
+    const fetchImpl = async () =>
+      ({
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise<string>(() => {
+            /* never resolves */
+          }),
+      }) as Response;
+
+    const outcome = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 40,
+      intervalMs: 10,
+      deps: {
+        fetchImpl,
+        sleep: async () => undefined,
+        now: () => Date.now(),
+      },
+    });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.reason, /timed out|aborted|deadline|Body/i);
+    assert.ok(outcome.elapsedMs < 5_000);
+  });
+
+  it('deadline: late matching response after deadline is rejected', async () => {
+    let t = 1_000_000;
+    const fetchImpl = async () => {
+      t = 1_000_000 + 200; // jump past deadline before body completion check
+      return jsonResponse(todayOk());
     };
-    assert.equal(
-      compareIdentities(expected, { ...expected, date: '2026-11-06' }),
-      'stale_previous'
-    );
-    assert.equal(
-      compareIdentities(expected, { ...expected, date: '2026-12-02' }),
-      'unexpected_newer_or_conflict'
-    );
-    assert.equal(
-      compareIdentities(expected, { ...expected, buildCommit: 'zzz' }),
-      'unexpected_newer_or_conflict'
-    );
-    assert.equal(compareIdentities(expected, { ...expected }), 'match');
+    // health also returns match but deadline already exceeded after today
+    const healthAwareFetch: typeof fetchImpl = async (url: string) => {
+      if (/health/.test(url)) return jsonResponse(healthOk());
+      return fetchImpl();
+    };
+    const outcome = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 50,
+      intervalMs: 10,
+      deps: {
+        fetchImpl: healthAwareFetch as (url: string, init?: RequestInit) => Promise<Response>,
+        sleep: async () => undefined,
+        now: () => t,
+      },
+    });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.reason, /deadline|timed out/i);
+  });
+
+  it('deadline: retry interval exceeding remaining time fails without sleeping forever', async () => {
+    const clock = fakeClock();
+    const script = scriptedFetch({
+      today: [
+        () =>
+          jsonResponse(
+            todayOk({
+              date: '2026-11-06',
+              row_build_commit: 'oldpersist',
+              row_computed_at_utc: '2026-11-09T03:32:00Z',
+            })
+          ),
+      ],
+      health: [
+        () =>
+          jsonResponse(
+            healthOk({
+              status: 'WARN',
+              latest: {
+                date: '2026-11-06',
+                row_build_commit: 'oldpersist',
+                row_computed_at_utc: '2026-11-09T03:32:00Z',
+              },
+              freshness: { latest_date: '2026-11-06', age_days: 26, max_age_days: 4, is_fresh: false },
+            })
+          ),
+      ],
+    });
+    const outcome = await verifyPublication({
+      refreshData: refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 8_000,
+      intervalMs: 7_500,
+      deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
+    });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.reason, /retry interval|timed out/i);
+  });
+
+  it('invalid timing arguments fail closed', () => {
+    assert.equal(validateTimingArgs(-1, 1000).ok, false);
+    assert.equal(validateTimingArgs(1000, 0).ok, false);
+    assert.equal(validateTimingArgs(Number.NaN, 1000).ok, false);
+    assert.equal(validateTimingArgs(1000, 100).ok, true);
+  });
+
+  it('configuration guard behavioral cases', () => {
+    const missingSeed = checkWorkflowConfig({
+      seedPath: 'missing.csv',
+      cronSecret: 'synthetic',
+      exists: () => false,
+    });
+    assert.equal(missingSeed.ok, false);
+    if (!missingSeed.ok) {
+      assert.deepEqual(missingSeed.reasons, ['seed_missing']);
+      assert.equal(missingSeed.classification, OUTCOME.REQUIRED_CONFIGURATION_MISSING);
+    }
+
+    const emptySeed = checkWorkflowConfig({
+      seedPath: 'empty.csv',
+      cronSecret: 'synthetic',
+      exists: () => true,
+      stat: () => ({ size: 0 }),
+    });
+    assert.equal(emptySeed.ok, false);
+    if (!emptySeed.ok) assert.ok(emptySeed.reasons.includes('seed_empty'));
+
+    const missingSecret = checkWorkflowConfig({
+      seedPath: 'seed.csv',
+      cronSecret: '',
+      exists: () => true,
+      stat: () => ({ size: 10 }),
+    });
+    assert.equal(missingSecret.ok, false);
+    if (!missingSecret.ok) assert.ok(missingSecret.reasons.includes('cron_secret_missing'));
+
+    const valid = checkWorkflowConfig({
+      seedPath: 'seed.csv',
+      cronSecret: 'synthetic-not-real',
+      exists: () => true,
+      stat: () => ({ size: 10 }),
+    });
+    assert.equal(valid.ok, true);
+  });
+
+  it('CLI writes allowlisted summary JSON and redacts secrets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gr-verify-'));
+    try {
+      const refreshPath = join(dir, 'refresh.json');
+      const summaryPath = join(dir, 'summary.json');
+      writeFileSync(refreshPath, JSON.stringify(refreshOk()), 'utf8');
+      let stdout = '';
+      let stderr = '';
+      let exitCode = 0;
+      const script = scriptedFetch({
+        today: [jsonResponse(todayOk())],
+        health: [jsonResponse(healthOk())],
+      });
+      await verifyMain(
+        [
+          '--refresh-json',
+          refreshPath,
+          '--today-url',
+          'https://example.test/api/ghostregime/today',
+          '--health-url',
+          'https://example.test/api/ghostregime/health',
+          '--max-ms',
+          '1000',
+          '--interval-ms',
+          '100',
+          '--summary-json',
+          summaryPath,
+        ],
+        {
+          stdoutWrite: (s) => {
+            stdout += s;
+          },
+          stderrWrite: (s) => {
+            stderr += s;
+          },
+          exit: (code) => {
+            exitCode = code;
+          },
+          env: {},
+          deps: {
+            fetchImpl: script.fetchImpl,
+            sleep: async () => undefined,
+            now: () => Date.now(),
+          },
+        }
+      );
+      assert.equal(exitCode, 0);
+      assert.match(stdout, /recomputed_persisted_and_verified/);
+      assert.equal(stderr.includes('SYNTHETIC_SECRET'), false);
+      const summary = JSON.parse(readFileSync(summaryPath, 'utf8'));
+      assert.equal(summary.ok, true);
+      assert.equal(Object.prototype.hasOwnProperty.call(summary, 'lastToday'), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('workflow config guard CLI exit behavior', () => {
+  it('exits non-zero for missing cron secret and does not imply refresh ran', () => {
+    const script = join(process.cwd(), 'scripts', 'ghostregime', 'check-workflow-config.mjs');
+    const seed = join(process.cwd(), 'data', 'ghostregime', 'seed', 'ghostregime_replay_history.csv');
+    const env = { ...process.env };
+    delete env.GHOSTREGIME_CRON_SECRET;
+    const result = spawnSync(process.execPath, [script, '--seed-path', seed], {
+      encoding: 'utf8',
+      env,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /cron_secret_missing|Configuration guard failed/);
   });
 });

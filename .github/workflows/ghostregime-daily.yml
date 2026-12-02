@@ -36,47 +36,8 @@ jobs:
           GHOSTREGIME_CRON_SECRET: ${{ secrets.GHOSTREGIME_CRON_SECRET }}
         run: |
           set -euo pipefail
-          SEED="data/ghostregime/seed/ghostregime_replay_history.csv"
-          FAIL="false"
-          REASONS=()
-
-          if [ ! -f "$SEED" ]; then
-            echo "::error::Seed file missing ($SEED)"
-            FAIL="true"
-            REASONS+=("seed_missing")
-          elif [ ! -s "$SEED" ]; then
-            echo "::error::Seed file empty ($SEED)"
-            FAIL="true"
-            REASONS+=("seed_empty")
-          fi
-
-          if [ -z "${GHOSTREGIME_CRON_SECRET:-}" ]; then
-            echo "::error::GHOSTREGIME_CRON_SECRET not set"
-            FAIL="true"
-            REASONS+=("cron_secret_missing")
-          fi
-
-          {
-            echo "## Configuration guard"
-            echo ""
-            if [ "$FAIL" = "true" ]; then
-              echo "### ❌ required_configuration_missing"
-              echo "- **Failure reason**: \`${REASONS[*]}\`"
-              echo "- **Note**: Missing seed or cron secret is a failed run, not a healthy skip."
-            else
-              echo "### ✅ Configuration present"
-              echo "- Seed file present and non-empty"
-              echo "- GHOSTREGIME_CRON_SECRET present"
-            fi
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$FAIL" = "true" ]; then
-            echo "classification=required_configuration_missing" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-          echo "classification=configured" >> "$GITHUB_OUTPUT"
+          # Shared fail-closed guard (tested). Prevents authenticated refresh when misconfigured.
+          node scripts/ghostregime/check-workflow-config.mjs
 
       - name: Scheduled refresh GhostRegime (persist latest when needed)
         id: refresh

@@ -22,7 +22,7 @@ Copy/legend static checks (`check:ghostregime-copy`, `check:ghostregime-legend`,
 
 Live/network/secret-dependent verification is **not** part of `test:ghostregime`. Do not treat production `/today`, paid Marketstack, or blob writes as unit coverage.
 
-Workflow publication verification (`scripts/ghostregime/verify-publication.mjs`) is covered by deterministic mocked-HTTP tests in `workflowPublicationVerify.test.ts` (auto-discovered). Those tests must not call production refresh endpoints or paid providers.
+Workflow publication verification (`scripts/ghostregime/verify-publication.mjs`) and the fail-closed config guard (`scripts/ghostregime/check-workflow-config.mjs`) are covered by deterministic mocked-HTTP / fixture tests in `workflowPublicationVerify.test.ts` (auto-discovered). Coverage includes transient expected-vs-older disagreement retries, hard deadline/abort behavior, strict persisted-row identity (no serving-commit fallback), unsupported refresh outcomes, public response contracts, allowlisted diagnostics, and configuration-guard exit behavior. Those tests must not call production refresh endpoints or paid providers.
 
 ### Test classes (do not collapse)
 
