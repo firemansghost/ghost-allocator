@@ -25,7 +25,7 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
 **Schedule**: **03:30 UTC Tuesday–Saturday** (America/Chicago Mon–Fri evening after US equity close, including Friday’s session).
 - **Cron**: `30 3 * * 2-6` (Tue–Sat UTC ≈ Mon–Fri 21:30 CST / 22:30 CDT)
 - **Workflow**: `.github/workflows/ghostregime-daily.yml`
-- **Session policy**: Eligibility is the latest **completed** US core equity session (XNYS calendar: weekends/holidays excluded, early closes recognized) after provider finalization (official close + 180 minutes). Calendar age (`max_age_days = 4` on `/health`) is diagnostic only and does **not** decide whether a new session is processed.
+- **Session policy**: Eligibility is the latest **completed** US core equity session (XNYS calendar: weekends/holidays/exceptional closures excluded, early closes recognized) after conservative multi-provider finalization: `max(official close + 180 minutes, 00:00 UTC on sessionDate+1)`. The UTC-day bound covers BTC/Yahoo date-key completion risk when equity+180 falls before end of the UTC calendar day (common in daylight time). Calendar age (`max_age_days = 4` on `/health`) is diagnostic only and does **not** decide whether a new session is processed.
 - **Actions**:
   1. Guard: **fail** the run if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset (`required_configuration_missing` — not a healthy skip)
   2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves persisted snapshot without market fetch when it already matches the eligible session; recomputes when the tip predates that session (including unchanged allocations); preserves last-known-good on incomplete/lagging provider data

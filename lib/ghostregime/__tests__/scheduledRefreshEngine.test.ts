@@ -79,7 +79,7 @@ function restoreLocalLatestState(saved: {
   );
 }
 
-function baseRow(date: string): GhostRegimeRow {
+function baseRow(date: string, overrides: Partial<GhostRegimeRow> = {}): GhostRegimeRow {
   return {
     date,
     run_date_utc: date,
@@ -112,6 +112,7 @@ function baseRow(date: string): GhostRegimeRow {
     row_computed_at_utc: `${date}T12:00:00.000Z`,
     row_build_commit: 'abc',
     row_engine_version: 'ghostregime-v1.0.2',
+    ...overrides,
   };
 }
 
@@ -276,5 +277,92 @@ describe('getGhostRegimeToday scheduled mode', () => {
     const { getGhostRegimeToday } = await import('../engine');
     await getGhostRegimeToday(false, true, false);
     assert.strictEqual(forceFetchCalled, true);
+  });
+
+  it('unsupported calendar with no latest: zero fetch, zero write, NOT_READY', async () => {
+    if (existsSync(LATEST_PATH)) unlinkSync(LATEST_PATH);
+    assert.strictEqual(existsSync(LATEST_PATH), false);
+
+    let writeProbeCalled = false;
+    defaultMarketDataProvider.getHistoricalPrices = (async () => {
+      writeProbeCalled = true;
+      throw new Error('must not fetch on calendar fail-closed');
+    }) as typeof defaultMarketDataProvider.getHistoricalPrices;
+
+    const { getGhostRegimeToday } = await import('../engine');
+    const runDate = new Date('2030-06-15T03:30:00.000Z');
+    const RealDate = Date;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (global as any).Date = class extends RealDate {
+      constructor(...args: ConstructorParameters<typeof RealDate>) {
+        if (args.length === 0) {
+          super(runDate.getTime());
+        } else {
+          super(...args);
+        }
+      }
+      static now() {
+        return runDate.getTime();
+      }
+    };
+
+    try {
+      await assert.rejects(
+        () => getGhostRegimeToday(false, false, true),
+        (err: Error & { diagnostics?: Record<string, unknown> }) => {
+          assert.strictEqual(err.message, 'GHOSTREGIME_NOT_READY');
+          assert.strictEqual(err.diagnostics?.stale_reason, 'CALENDAR_UNSUPPORTED');
+          return true;
+        }
+      );
+      assert.strictEqual(writeProbeCalled, false);
+      assert.strictEqual(existsSync(LATEST_PATH), false);
+    } finally {
+      global.Date = RealDate;
+      // Restore fixture tip for subsequent tests in this file (after() still restores original).
+      writeFileSync(LATEST_PATH, JSON.stringify(baseRow('2026-06-12')), 'utf-8');
+    }
+  });
+
+  it('future-dated tip fails closed without fetch even when stale', async () => {
+    writeFileSync(
+      LATEST_PATH,
+      JSON.stringify(baseRow('2026-06-20', { stale: true, stale_reason: 'PRIOR' })),
+      'utf-8'
+    );
+    let scheduledFetchCalled = false;
+    defaultMarketDataProvider.getHistoricalPrices = (async () => {
+      scheduledFetchCalled = true;
+      return [];
+    }) as typeof defaultMarketDataProvider.getHistoricalPrices;
+
+    const { getGhostRegimeToday } = await import('../engine');
+    const runDate = new Date('2026-06-15T03:30:00.000Z');
+    const RealDate = Date;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (global as any).Date = class extends RealDate {
+      constructor(...args: ConstructorParameters<typeof RealDate>) {
+        if (args.length === 0) {
+          super(runDate.getTime());
+        } else {
+          super(...args);
+        }
+      }
+      static now() {
+        return runDate.getTime();
+      }
+    };
+
+    try {
+      const row = await getGhostRegimeToday(false, false, true);
+      assert.strictEqual(scheduledFetchCalled, false);
+      assert.strictEqual(row.stale, true);
+      assert.strictEqual(row.stale_reason, 'FUTURE_DATED_PERSISTED');
+      assert.strictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_stale_carry_forward');
+      assert.notStrictEqual(row.serve_metadata?.refresh_outcome, 'served_persisted_snapshot');
+    } finally {
+      global.Date = RealDate;
+      writeFileSync(LATEST_PATH, JSON.stringify(baseRow('2026-06-12')), 'utf-8');
+    }
   });
 });

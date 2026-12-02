@@ -10,6 +10,8 @@ import {
   formatDateInTimeZone,
   getUsEquityCalendarStatus,
   getUsEquitySessionInfo,
+  getEquityFinalizationInstant,
+  getUtcDayFinalizationInstant,
   getSessionFinalizationInstant,
   isSessionFinalized,
   isUsEquityTradingSession,
@@ -25,10 +27,10 @@ describe('usEquityCalendar coverage', () => {
   });
 });
 
-describe('weekend / holiday / early-close', () => {
+describe('weekend / holiday / early-close / exceptional closure', () => {
   it('excludes weekends', () => {
-    assert.strictEqual(getUsEquityCalendarStatus('2026-12-05'), 'weekend'); // Saturday
-    assert.strictEqual(getUsEquityCalendarStatus('2026-12-06'), 'weekend'); // Sunday
+    assert.strictEqual(getUsEquityCalendarStatus('2026-12-05'), 'weekend');
+    assert.strictEqual(getUsEquityCalendarStatus('2026-12-06'), 'weekend');
     assert.strictEqual(isUsEquityTradingSession('2026-12-05'), false);
   });
 
@@ -36,6 +38,13 @@ describe('weekend / holiday / early-close', () => {
     assert.strictEqual(getUsEquityCalendarStatus('2026-04-03'), 'holiday');
     assert.strictEqual(getUsEquityCalendarStatus('2026-07-03'), 'holiday');
     assert.strictEqual(isUsEquityTradingSession('2026-04-03'), false);
+  });
+
+  it('excludes 2025-01-09 Carter national day of mourning', () => {
+    assert.strictEqual(getUsEquityCalendarStatus('2025-01-09'), 'holiday');
+    assert.strictEqual(isUsEquityTradingSession('2025-01-09'), false);
+    const around = resolveLatestEligibleUsEquitySession(new Date('2025-01-10T12:00:00.000Z'));
+    assert.notStrictEqual(around.sessionDate, '2025-01-09');
   });
 
   it('marks early-close sessions with 13:00 ET close', () => {
@@ -55,13 +64,11 @@ describe('weekend / holiday / early-close', () => {
 
 describe('DST and year-boundary', () => {
   it('converts EST (standard) wall time correctly', () => {
-    // 2026-01-02 16:00 EST = 21:00 UTC
     const close = zonedWallTimeToUtc('2026-01-02', 16, 0);
     assert.strictEqual(close.toISOString(), '2026-01-02T21:00:00.000Z');
   });
 
   it('converts EDT (daylight) wall time correctly', () => {
-    // 2026-06-12 16:00 EDT = 20:00 UTC
     const close = zonedWallTimeToUtc('2026-06-12', 16, 0);
     assert.strictEqual(close.toISOString(), '2026-06-12T20:00:00.000Z');
   });
@@ -73,43 +80,63 @@ describe('DST and year-boundary', () => {
   });
 
   it('formats America/New_York civil date across UTC midnight', () => {
-    const instant = new Date('2026-06-15T03:30:00.000Z'); // Sun evening ET
+    const instant = new Date('2026-06-15T03:30:00.000Z');
     assert.strictEqual(formatDateInTimeZone(instant), '2026-06-14');
   });
 });
 
-describe('finalization cutoff', () => {
-  it('before finalization: session not eligible', () => {
-    const close = getSessionFinalizationInstant('2026-12-01');
-    assert.ok(close);
-    const before = new Date(close!.getTime() - 60_000);
-    assert.strictEqual(isSessionFinalized('2026-12-01', before), false);
-    const resolved = resolveLatestEligibleUsEquitySession(before);
-    assert.notStrictEqual(resolved.sessionDate, '2026-12-01');
+describe('finalization cutoff (conservative multi-provider)', () => {
+  it('summer regular: UTC-day bound dominates equity+180 (23:00 UTC < next midnight)', () => {
+    const equity = getEquityFinalizationInstant('2026-06-12');
+    const utcDay = getUtcDayFinalizationInstant('2026-06-12');
+    const combined = getSessionFinalizationInstant('2026-06-12');
+    assert.ok(equity && utcDay && combined);
+    assert.strictEqual(equity!.toISOString(), '2026-06-12T23:00:00.000Z');
+    assert.strictEqual(utcDay!.toISOString(), '2026-06-13T00:00:00.000Z');
+    assert.strictEqual(combined!.toISOString(), '2026-06-13T00:00:00.000Z');
   });
 
-  it('after finalization: session eligible', () => {
-    const close = getSessionFinalizationInstant('2026-12-01');
-    assert.ok(close);
-    const after = new Date(close!.getTime() + 60_000);
-    assert.strictEqual(isSessionFinalized('2026-12-01', after), true);
+  it('before finalization: session not eligible (summer)', () => {
+    const before = new Date('2026-06-12T23:30:00.000Z'); // after equity+180, before UTC-day end
+    assert.strictEqual(isSessionFinalized('2026-06-12', before), false);
+    const resolved = resolveLatestEligibleUsEquitySession(before);
+    assert.notStrictEqual(resolved.sessionDate, '2026-06-12');
+  });
+
+  it('after finalization: session eligible (summer)', () => {
+    const after = new Date('2026-06-13T00:00:00.000Z');
+    assert.strictEqual(isSessionFinalized('2026-06-12', after), true);
     const resolved = resolveLatestEligibleUsEquitySession(after);
     assert.strictEqual(resolved.ok, true);
-    assert.strictEqual(resolved.sessionDate, '2026-12-01');
+    assert.strictEqual(resolved.sessionDate, '2026-06-12');
+  });
+
+  it('early-close summer: still waits for UTC-day end', () => {
+    // 2025-07-03 early close; equity+180 = 13:00 EDT + 180m = 16:00 EDT = 20:00 UTC
+    const equity = getEquityFinalizationInstant('2025-07-03');
+    const combined = getSessionFinalizationInstant('2025-07-03');
+    assert.ok(equity && combined);
+    assert.strictEqual(equity!.toISOString(), '2025-07-03T20:00:00.000Z');
+    assert.strictEqual(combined!.toISOString(), '2025-07-04T00:00:00.000Z');
+    assert.strictEqual(isSessionFinalized('2025-07-03', new Date('2025-07-03T22:00:00.000Z')), false);
+    assert.strictEqual(isSessionFinalized('2025-07-03', new Date('2025-07-04T00:00:00.000Z')), true);
   });
 
   it('Friday evening Central cron instant finalizes Friday session', () => {
-    // Proposed schedule: Sat 03:30 UTC = Fri 21:30 CST / Fri 22:30 CDT
-    // 2026-12-05 is Saturday; 03:30 UTC is Fri Dec 4 evening CT — use Dec 2026 Friday:
-    // Friday 2026-12-04 21:30 CST = Saturday 03:30 UTC
     const cron = new Date('2026-12-05T03:30:00.000Z');
     const resolved = resolveLatestEligibleUsEquitySession(cron);
     assert.strictEqual(resolved.ok, true);
     assert.strictEqual(resolved.sessionDate, '2026-12-04');
   });
 
+  it('manual scheduled before cutoff does not select unfinalized session', () => {
+    const before = new Date('2026-06-12T22:00:00.000Z');
+    const resolved = resolveLatestEligibleUsEquitySession(before);
+    assert.notStrictEqual(resolved.sessionDate, '2026-06-12');
+  });
+
   it('weekend resolves to prior Friday session when finalized', () => {
-    const sundayEvening = new Date('2026-06-15T03:30:00.000Z'); // historical Mon-slot → Sunday ET
+    const sundayEvening = new Date('2026-06-15T03:30:00.000Z');
     const resolved = resolveLatestEligibleUsEquitySession(sundayEvening);
     assert.strictEqual(resolved.ok, true);
     assert.strictEqual(resolved.sessionDate, '2026-06-12');

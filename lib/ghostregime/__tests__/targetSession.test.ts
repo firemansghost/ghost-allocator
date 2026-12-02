@@ -1,5 +1,5 @@
 /**
- * Target-session completeness + publication safeguards
+ * Target-session completeness — shared observation boundary with compute filters
  */
 
 import { describe, it } from 'node:test';
@@ -8,14 +8,19 @@ import type { MarketDataPoint } from '../types';
 import { MARKET_SYMBOLS } from '../config';
 import {
   TARGET_SESSION_MANDATORY_SYMBOLS,
+  filterMarketDataOnOrBeforeSession,
   hasObservationOnSession,
+  marketPointDateKey,
+  resolveTargetSessionObservation,
+  targetSessionInclusiveEnd,
   validateTargetSessionCompleteness,
 } from '../targetSession';
+import { calculateTR, getDataForSymbol } from '../dataWindows';
 
-function point(symbol: string, dateStr: string, close = 100): MarketDataPoint {
+function point(symbol: string, isoInstant: string, close = 100): MarketDataPoint {
   return {
     symbol,
-    date: new Date(`${dateStr}T00:00:00.000Z`),
+    date: new Date(isoInstant),
     open: close,
     high: close,
     low: close,
@@ -24,60 +29,106 @@ function point(symbol: string, dateStr: string, close = 100): MarketDataPoint {
   };
 }
 
-function series(symbol: string, endDate: string, count: number): MarketDataPoint[] {
-  const end = new Date(`${endDate}T00:00:00.000Z`);
+function seriesEndingAt(
+  symbol: string,
+  endDateKey: string,
+  count: number,
+  timeSuffix = 'T00:00:00.000Z'
+): MarketDataPoint[] {
+  const endMidnight = new Date(`${endDateKey}T00:00:00.000Z`);
   const out: MarketDataPoint[] = [];
   for (let i = count - 1; i >= 0; i -= 1) {
-    const d = new Date(end.getTime() - i * 24 * 60 * 60 * 1000);
+    const d = new Date(endMidnight.getTime() - i * 24 * 60 * 60 * 1000);
     const key = d.toISOString().split('T')[0];
-    out.push(point(symbol, key, 100 + (count - i) * 0.01));
+    const instant = i === 0 ? `${endDateKey}${timeSuffix}` : `${key}T00:00:00.000Z`;
+    out.push(point(symbol, instant, 100 + (count - i) * 0.01));
   }
   return out;
 }
 
-function fullMandatoryAt(session: string, obs = 420): MarketDataPoint[] {
+function fullMandatoryAt(
+  session: string,
+  obs = 420,
+  timeSuffix = 'T00:00:00.000Z'
+): MarketDataPoint[] {
   let md: MarketDataPoint[] = [];
   for (const symbol of TARGET_SESSION_MANDATORY_SYMBOLS) {
-    md = md.concat(series(symbol, session, obs));
+    md = md.concat(seriesEndingAt(symbol, session, obs, timeSuffix));
   }
   return md;
 }
 
-describe('validateTargetSessionCompleteness', () => {
+describe('observation boundary', () => {
   const target = '2026-12-01';
 
-  it('accepts complete mandatory observations for the target session', () => {
-    const md = fullMandatoryAt(target);
+  it('inclusive end includes afternoon UTC target-day bars and excludes next day', () => {
+    const end = targetSessionInclusiveEnd(target);
+    const afternoon = new Date('2026-12-01T14:30:00.000Z');
+    const nextMidnight = new Date('2026-12-02T00:00:00.000Z');
+    assert.ok(afternoon.getTime() <= end.getTime());
+    assert.ok(nextMidnight.getTime() > end.getTime());
+  });
+
+  it('accepts midnight and after-noon target observations', () => {
+    for (const suffix of ['T00:00:00.000Z', 'T14:30:00.000Z'] as const) {
+      const md = fullMandatoryAt(target, 420, suffix);
+      const r = validateTargetSessionCompleteness({
+        marketData: md,
+        targetSessionDate: target,
+        latestPersistedDate: '2026-11-28',
+      });
+      assert.strictEqual(r.ok, true, suffix);
+      const spy = resolveTargetSessionObservation(md, MARKET_SYMBOLS.SPY, target);
+      assert.ok(spy.ok);
+      assert.ok(spy.ok && spy.point.date.getTime() <= targetSessionInclusiveEnd(target).getTime());
+    }
+  });
+
+  it('mixed provider timestamps: Stooq midnight + Yahoo afternoon on target', () => {
+    let md = fullMandatoryAt(target, 420, 'T00:00:00.000Z');
+    // Replace SPY target bar with Yahoo-like afternoon timestamp
+    md = md.filter(
+      (p) => !(p.symbol === MARKET_SYMBOLS.SPY && marketPointDateKey(p.date) === target)
+    );
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-01T14:30:00.000Z', 111));
     const r = validateTargetSessionCompleteness({
       marketData: md,
       targetSessionDate: target,
       latestPersistedDate: '2026-11-28',
     });
     assert.strictEqual(r.ok, true);
-    assert.strictEqual(r.candidateAsofDate, target);
+    const bounded = filterMarketDataOnOrBeforeSession(md, target);
+    const spy = getDataForSymbol(bounded, MARKET_SYMBOLS.SPY);
+    const last = spy[spy.length - 1];
+    assert.strictEqual(marketPointDateKey(last.date), target);
+    assert.strictEqual(last.close, 111);
+    // Prove calculateTR consumes the afternoon target bar under inclusive end
+    const tr = calculateTR(spy, 2, targetSessionInclusiveEnd(target));
+    assert.ok(Number.isFinite(tr));
   });
 
-  it('flags required input missing target-session observation', () => {
-    const md = fullMandatoryAt(target).filter(
-      (p) => !(p.symbol === MARKET_SYMBOLS.SPY && p.date.toISOString().startsWith(target))
-    );
+  it('later-session observations are present but excluded from target computation window', () => {
+    let md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-02T14:30:00.000Z', 999));
     const r = validateTargetSessionCompleteness({
       marketData: md,
       targetSessionDate: target,
       latestPersistedDate: '2026-11-28',
     });
-    assert.strictEqual(r.ok, false);
-    assert.strictEqual(r.reason, 'missing_session_observation');
-    assert.ok(r.missingSymbols.includes(MARKET_SYMBOLS.SPY));
+    assert.strictEqual(r.ok, true);
+    const bounded = filterMarketDataOnOrBeforeSession(md, target);
+    assert.ok(!bounded.some((p) => p.close === 999));
+    assert.ok(hasObservationOnSession(md, MARKET_SYMBOLS.SPY, target));
   });
 
-  it('flags lagging provider (candidate as-of behind target)', () => {
-    // All symbols end on prior session except we remove target bars entirely for HYG
-    let md = fullMandatoryAt('2026-11-28');
-    // Add target bars for all but HYG
+  it('missing target observation despite later data fails', () => {
+    let md = fullMandatoryAt('2026-11-28', 420);
     for (const symbol of TARGET_SESSION_MANDATORY_SYMBOLS) {
-      if (symbol === MARKET_SYMBOLS.HYG) continue;
-      md.push(point(symbol, target));
+      if (symbol === MARKET_SYMBOLS.SPY) {
+        md.push(point(symbol, '2026-12-02T14:30:00.000Z', 120));
+        continue;
+      }
+      md.push(point(symbol, '2026-12-01T14:30:00.000Z', 120));
     }
     const r = validateTargetSessionCompleteness({
       marketData: md,
@@ -86,67 +137,23 @@ describe('validateTargetSessionCompleteness', () => {
     });
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.reason, 'missing_session_observation');
-    assert.ok(r.missingSymbols.includes(MARKET_SYMBOLS.HYG));
+    assert.ok(r.missingSymbols.includes(MARKET_SYMBOLS.SPY));
   });
 
-  it('rejects future-dated or mismatched candidate relative to target', () => {
-    // Build data whose min latest across core is prior day while all mandatory still have target bars
-    // Impossible if all have target — simulate by making one core symbol only have future bar without target.
-    // Use missing target for TIP and a later bar only.
-    let md = fullMandatoryAt('2026-11-28');
-    for (const symbol of TARGET_SESSION_MANDATORY_SYMBOLS) {
-      if (symbol === MARKET_SYMBOLS.TIP) {
-        md.push(point(symbol, '2026-12-02'));
-        continue;
-      }
-      md.push(point(symbol, target));
-    }
+  it('ambiguous disagreeing duplicates on target day fail', () => {
+    let md = fullMandatoryAt(target, 420, 'T00:00:00.000Z');
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-01T14:30:00.000Z', 200));
     const r = validateTargetSessionCompleteness({
       marketData: md,
       targetSessionDate: target,
       latestPersistedDate: '2026-11-28',
     });
     assert.strictEqual(r.ok, false);
-    assert.ok(
-      r.reason === 'missing_session_observation' || r.reason === 'future_or_mismatched_candidate'
-    );
+    assert.strictEqual(r.reason, 'ambiguous_session_observation');
   });
 
-  it('rejects duplicate / older candidate that would not advance tip', () => {
-    const md = fullMandatoryAt(target);
-    const r = validateTargetSessionCompleteness({
-      marketData: md,
-      targetSessionDate: target,
-      latestPersistedDate: target,
-    });
-    assert.strictEqual(r.ok, false);
-    assert.strictEqual(r.reason, 'duplicate_or_not_newer');
-  });
-
-  it('rejects as-of regression when persisted tip is after target', () => {
-    const md = fullMandatoryAt(target);
-    const r = validateTargetSessionCompleteness({
-      marketData: md,
-      targetSessionDate: target,
-      latestPersistedDate: '2026-12-02',
-    });
-    assert.strictEqual(r.ok, false);
-    assert.strictEqual(r.reason, 'asof_regression');
-  });
-
-  it('unchanged allocations still allow a new session observation (validation independent of regime)', () => {
-    const md = fullMandatoryAt(target);
-    const r = validateTargetSessionCompleteness({
-      marketData: md,
-      targetSessionDate: target,
-      latestPersistedDate: '2026-11-30',
-    });
-    assert.strictEqual(r.ok, true);
-    assert.strictEqual(hasObservationOnSession(md, MARKET_SYMBOLS.SPY, target), true);
-  });
-
-  it('flags insufficient history windows', () => {
-    const md = fullMandatoryAt(target, 30);
+  it('insufficient history fails', () => {
+    const md = fullMandatoryAt(target, 30, 'T14:30:00.000Z');
     const r = validateTargetSessionCompleteness({
       marketData: md,
       targetSessionDate: target,
@@ -154,5 +161,41 @@ describe('validateTargetSessionCompleteness', () => {
     });
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.reason, 'insufficient_history');
+  });
+
+  it('duplicate valid tip rejected unless same-date recovery allowed', () => {
+    const md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
+    const blocked = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: target,
+      allowSameDateRecovery: false,
+    });
+    assert.strictEqual(blocked.reason, 'duplicate_or_not_newer');
+    const allowed = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: target,
+      allowSameDateRecovery: true,
+    });
+    assert.strictEqual(allowed.ok, true);
+  });
+
+  it('unchanged allocations still allow a new session observation', () => {
+    const md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
+    const r = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: '2026-11-30',
+    });
+    assert.strictEqual(r.ok, true);
+  });
+
+  it('midnight-only fixtures: noon vs inclusive-end consume identical closes for TR', () => {
+    const md = fullMandatoryAt(target, 50, 'T00:00:00.000Z');
+    const spy = getDataForSymbol(md, MARKET_SYMBOLS.SPY);
+    const noon = new Date(`${target}T12:00:00.000Z`);
+    const eod = targetSessionInclusiveEnd(target);
+    assert.strictEqual(calculateTR(spy, 21, noon), calculateTR(spy, 21, eod));
   });
 });

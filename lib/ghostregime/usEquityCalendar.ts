@@ -1,18 +1,28 @@
 /**
  * Deterministic US core equity (XNYS/NYSE) session calendar for GhostRegime scheduled processing.
  *
- * Authoritative holiday/early-close evidence: https://www.nyse.com/trade/hours-calendars
+ * Authoritative holiday/early-close evidence:
+ * - https://www.nyse.com/trade/hours-calendars
+ * - Exceptional closure 2025-01-09 (Carter national day of mourning):
+ *   https://ir.theice.com/press/news-details/2024/The-New-York-Stock-Exchange-Will-Close-Markets-on-January-9-to-Honor-the-Passing-of-Former-President-Jimmy-Carter-on-National-Day-of-Mourning/default.aspx
+ *
  * No live calendar-service dependency. Fail closed outside the supported coverage window.
  *
- * Date conventions:
- * - Session dates are America/New_York civil dates (YYYY-MM-DD).
- * - Provider finalization cutoff is official session close (16:00 ET regular / 13:00 ET early)
+ * Finalization policy (conservative, multi-provider):
+ * - Equity/VIX/PDBC operational assumption: official close (16:00 ET regular / 13:00 ET early)
  *   plus PROVIDER_FINALIZATION_LAG_MINUTES.
+ * - UTC-day safety for BTC/Yahoo date-key conventions: not before 00:00 UTC on sessionDate+1
+ *   (end of the session's UTC calendar day). A summer 19:00 ET cutoff is 23:00 UTC and can
+ *   precede completion of a UTC-dated BTC daily bar.
+ * - Eligible instant = max(equity+lag, utcDayEnd).
  */
 
 export const US_EQUITY_SESSION_TIME_ZONE = 'America/New_York';
 
-/** Minutes after official close before a completed session is eligible for scheduled processing. */
+/**
+ * Minutes after official equity close (operational assumption for equity/VIX/PDBC readiness).
+ * Not alone sufficient for BTC UTC-day bars — see UTC-day finalization bound.
+ */
 export const PROVIDER_FINALIZATION_LAG_MINUTES = 180;
 
 /** Inclusive coverage for explicit holiday / early-close tables. */
@@ -23,7 +33,7 @@ export const US_EQUITY_CALENDAR_COVERAGE = {
 
 /** Full-day NYSE closures (no regular equity session). */
 const NYSE_FULL_HOLIDAYS: ReadonlySet<string> = new Set([
-  // 2024
+  // 2024 — NYSE holiday calendar
   '2024-01-01',
   '2024-01-15',
   '2024-02-19',
@@ -36,6 +46,7 @@ const NYSE_FULL_HOLIDAYS: ReadonlySet<string> = new Set([
   '2024-12-25',
   // 2025
   '2025-01-01',
+  '2025-01-09', // Exceptional: Carter national day of mourning (ICE/NYSE press release)
   '2025-01-20',
   '2025-02-17',
   '2025-04-18',
@@ -224,12 +235,31 @@ export function getUsEquitySessionInfo(dateStr: string): UsEquitySessionInfo | n
   };
 }
 
-/** Instant when provider finalization cutoff is reached for a trading session. */
-export function getSessionFinalizationInstant(dateStr: string): Date | null {
+/** Equity-only finalization instant (close ET + lag). */
+export function getEquityFinalizationInstant(dateStr: string): Date | null {
   const info = getUsEquitySessionInfo(dateStr);
   if (!info) return null;
   const closeUtc = zonedWallTimeToUtc(dateStr, info.closeHourEt, info.closeMinuteEt);
   return new Date(closeUtc.getTime() + PROVIDER_FINALIZATION_LAG_MINUTES * 60_000);
+}
+
+/**
+ * End of the session's UTC calendar day (00:00 UTC on sessionDate+1).
+ * Conservative bound so UTC-dated BTC/Yahoo daily bars for `sessionDate` can complete.
+ */
+export function getUtcDayFinalizationInstant(dateStr: string): Date | null {
+  if (!isIsoCalendarDate(dateStr)) return null;
+  return new Date(`${addCalendarDaysIso(dateStr, 1)}T00:00:00.000Z`);
+}
+
+/**
+ * Conservative multi-provider finalization: max(equity+lag, UTC-day end).
+ */
+export function getSessionFinalizationInstant(dateStr: string): Date | null {
+  const equity = getEquityFinalizationInstant(dateStr);
+  const utcDay = getUtcDayFinalizationInstant(dateStr);
+  if (!equity || !utcDay) return null;
+  return new Date(Math.max(equity.getTime(), utcDay.getTime()));
 }
 
 export function isSessionFinalized(dateStr: string, now: Date): boolean {
@@ -281,10 +311,6 @@ export function resolveLatestEligibleUsEquitySession(now: Date = new Date()): El
   }
 
   const nyDate = formatDateInTimeZone(now, US_EQUITY_SESSION_TIME_ZONE);
-  if (!isDateWithinCalendarCoverage(nyDate) && !isDateWithinCalendarCoverage(addCalendarDaysIso(nyDate, -1))) {
-    // Allow looking one day back near coverage edges; still fail if search cannot resolve.
-  }
-
   const anchor = findLatestTradingSessionOnOrBefore(nyDate);
   if (anchor.unsupported) {
     return {
