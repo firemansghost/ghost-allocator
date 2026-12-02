@@ -140,7 +140,7 @@ describe('observation boundary', () => {
     assert.ok(r.missingSymbols.includes(MARKET_SYMBOLS.SPY));
   });
 
-  it('ambiguous disagreeing duplicates on target day fail', () => {
+  it('disagreeing duplicates on target day fail', () => {
     let md = fullMandatoryAt(target, 420, 'T00:00:00.000Z');
     md.push(point(MARKET_SYMBOLS.SPY, '2026-12-01T14:30:00.000Z', 200));
     const r = validateTargetSessionCompleteness({
@@ -149,7 +149,51 @@ describe('observation boundary', () => {
       latestPersistedDate: '2026-11-28',
     });
     assert.strictEqual(r.ok, false);
-    assert.strictEqual(r.reason, 'ambiguous_session_observation');
+    assert.strictEqual(r.reason, 'duplicate_session_observation');
+  });
+
+  it('equal-close duplicate observations on target day fail', () => {
+    let md = fullMandatoryAt(target, 420, 'T00:00:00.000Z');
+    const spyTarget = md.find(
+      (p) => p.symbol === MARKET_SYMBOLS.SPY && marketPointDateKey(p.date) === target
+    );
+    assert.ok(spyTarget);
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-01T18:00:00.000Z', spyTarget!.close));
+    const r = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: '2026-11-28',
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, 'duplicate_session_observation');
+  });
+
+  it('invalid non-positive target price fails closed', () => {
+    let md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
+    md = md.filter(
+      (p) => !(p.symbol === MARKET_SYMBOLS.SPY && marketPointDateKey(p.date) === target)
+    );
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-01T14:30:00.000Z', 0));
+    const r = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: '2026-11-28',
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, 'invalid_session_observation');
+  });
+
+  it('duplicate historical session keys cannot satisfy window sufficiency', () => {
+    let md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
+    // Duplicate an interior history key (not the target) for SPY.
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-11-15T00:00:00.000Z', 105));
+    const r = validateTargetSessionCompleteness({
+      marketData: md,
+      targetSessionDate: target,
+      latestPersistedDate: '2026-11-28',
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, 'duplicate_history_observation');
   });
 
   it('insufficient history fails', () => {

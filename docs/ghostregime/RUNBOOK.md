@@ -239,7 +239,7 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/health
 3. Verify market data providers are operational:
    - **Stooq**: `https://stooq.com/q/d/l/?s=spy.us&d1=...&d2=...&i=d`
    - **CBOE VIX**: `https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv`
-   - **AlphaVantage**: Check rate limits (free tier: 5 calls/min, 500/day)
+   - **AlphaVantage**: Check rate limits (standard published allowance for most datasets: 5 calls/min, **25 requests/day** — see https://www.alphavantage.co/support/; distinguish request quota from endpoint entitlement and account-specific usage)
 
 **Fix**:
 - If provider is down: Wait for provider recovery (usually resolves within hours)
@@ -283,8 +283,9 @@ Publication verification is separate from freshness WARN. A WARN age with a matc
 ### Typical Provider Issues
 
 **AlphaVantage (PDBC)**:
-- **Rate limit**: "Thank you for using Alpha Vantage! Our standard API call frequency is 5 calls per minute and 500 calls per day."
-- **Fix**: Wait for rate limit reset or upgrade to premium tier
+- **Rate limit (published standard)**: 5 calls per minute and **25 requests per day** for most datasets on the standard/free allowance ([Alpha Vantage support](https://www.alphavantage.co/support/)). Do not treat older “500/day” text as current. Request quota is distinct from endpoint entitlement and any account-specific premium usage.
+- **Envelope estimates**: Any local request-envelope counts in diagnostics or operator notes are **estimates**, not measured capacity guarantees.
+- **Fix**: Wait for rate limit reset or upgrade to a higher tier if entitled
 - **Fallback**: System automatically uses DBC (Stooq) as proxy
 
 **CBOE VIX**:

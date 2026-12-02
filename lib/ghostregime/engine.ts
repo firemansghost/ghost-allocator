@@ -59,8 +59,11 @@ import {
   isPersistedRowSchemaOutdated,
 } from './scheduledRefresh';
 import {
+  filterMarketDataOnOrBeforeSession,
+  persistedSnapshotIdentity,
   targetSessionInclusiveEnd,
   validateTargetSessionCompleteness,
+  wouldSkipHistoryAppend,
 } from './targetSession';
 
 /** Structured fields attached to stale rows and NOT_READY errors for observability */
@@ -606,7 +609,7 @@ export async function getGhostRegimeToday(
     firstFetchEnd = endDate;
 
     const allSymbols = Object.values(MARKET_SYMBOLS);
-    const marketData = await defaultMarketDataProvider.getHistoricalPrices(
+    let marketData = await defaultMarketDataProvider.getHistoricalPrices(
       allSymbols,
       startDate,
       endDate
@@ -754,7 +757,11 @@ export async function getGhostRegimeToday(
         const staleReason =
           targetCheck.reason === 'missing_session_observation' ||
           targetCheck.reason === 'future_or_mismatched_candidate' ||
-          targetCheck.reason === 'ambiguous_session_observation'
+          targetCheck.reason === 'ambiguous_session_observation' ||
+          targetCheck.reason === 'duplicate_session_observation' ||
+          targetCheck.reason === 'invalid_session_observation' ||
+          targetCheck.reason === 'duplicate_history_observation' ||
+          targetCheck.reason === 'invalid_history_observation'
             ? 'TARGET_SESSION_INCOMPLETE'
             : targetCheck.reason === 'insufficient_history'
               ? 'INSUFFICIENT_HISTORY'
@@ -832,7 +839,10 @@ export async function getGhostRegimeToday(
       }
 
       // Inclusive UTC-day end so validation-accepted target-day bars (incl. after noon) reach compute.
+      // Bound the dataset so calculation windows match the validated observation set (no later-session bars).
       asofDate = targetSessionInclusiveEnd(scheduledTargetSession);
+      marketData = filterMarketDataOnOrBeforeSession(marketData, scheduledTargetSession);
+      firstMarketData = marketData;
       firstAsofDate = asofDate;
       diagnostics = checkCoreSymbolStatus(marketData, asofDate, providerDiagnostics);
       firstDiagnostics = diagnostics;
@@ -992,22 +1002,37 @@ export async function getGhostRegimeToday(
     if (!row.stale && !includeDebug) {
       const { data_source, force_enabled, debug_enabled, build_commit, engine_version, ...persistableRow } = row;
 
-      // Scheduled: re-check target identity / no-regression immediately before persistence.
+      // Scheduled: fresh tip reread + history consistency immediately before persistence.
+      // Final reread reduces race risk but is not an atomic concurrency guarantee.
       if (scheduledRefresh && scheduledTargetSession) {
-        if (persistableRow.date !== scheduledTargetSession) {
+        const freshLatest = await storage.readLatest();
+        const initialIdentity = persistedSnapshotIdentity(latest);
+        const freshIdentity = persistedSnapshotIdentity(freshLatest);
+        if (initialIdentity !== freshIdentity) {
+          persistRejectedReason = 'concurrent_latest_identity_changed';
+        } else if (persistableRow.date !== scheduledTargetSession) {
           persistRejectedReason = `target_session_mismatch:${persistableRow.date}!=${scheduledTargetSession}`;
+        } else if (freshLatest?.date && freshLatest.date > scheduledTargetSession) {
+          persistRejectedReason = `asof_regression:${freshLatest.date}>${scheduledTargetSession}`;
         } else if (
-          latest?.date &&
-          latest.date > scheduledTargetSession
-        ) {
-          persistRejectedReason = `asof_regression:${latest.date}>${scheduledTargetSession}`;
-        } else if (
-          latest?.date === scheduledTargetSession &&
+          freshLatest?.date === scheduledTargetSession &&
           !scheduledAllowSameDateRecovery &&
-          latest.stale !== true &&
-          !isPersistedRowSchemaOutdated(latest)
+          freshLatest.stale !== true &&
+          !isPersistedRowSchemaOutdated(freshLatest)
         ) {
           persistRejectedReason = 'duplicate_valid_target_session';
+        } else {
+          const historyNow = await storage.readHistory();
+          const sameDateEngine = historyNow.filter(
+            (h) =>
+              h.date === persistableRow.date &&
+              h.row_engine_version === persistableRow.row_engine_version
+          );
+          if (sameDateEngine.length > 0 || wouldSkipHistoryAppend(historyNow, persistableRow)) {
+            // Adapters skip append while writeLatest would still replace tip → identity divergence.
+            persistRejectedReason =
+              'history_same_date_engine_exists_recovery_requires_operator_authorization';
+          }
         }
       }
 

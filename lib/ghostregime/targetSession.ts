@@ -2,22 +2,21 @@
  * Target-session completeness for scheduled GhostRegime computation.
  *
  * Observation boundary (validation + scheduled compute share this contract):
- * - Session identity is the YYYY-MM-DD date key from `Date.toISOString().split('T')[0]`
- *   (same convention diagnostics / Stooq / CoinGecko normalization / Yahoo UTC keys use).
- * - Inclusive as-of instant for timestamp filters is end of the session's UTC calendar day
- *   (`sessionDateT23:59:59.999Z`). This includes target-day Yahoo bars after UTC noon while
- *   excluding later-session days — without changing TR/VAMS formulas.
+ * - Session identity is the YYYY-MM-DD date key from `Date.toISOString().split('T')[0]`.
+ * - Inclusive as-of instant is end of the session's UTC calendar day
+ *   (`sessionDateT23:59:59.999Z`), including target-day bars after UTC noon and excluding
+ *   later-session days. Fixing the old noon exclusion can change which valid target-day
+ *   Yahoo timestamps are consumed; formulas are unchanged.
  *
- * Provider date conventions (documented; parsers unchanged):
- * - Stooq CSV: `new Date('YYYY-MM-DD')` → UTC midnight.
- * - AlphaVantage PDBC: `new Date(dateStr)` → UTC midnight.
- * - CBOE VIX: local `new Date(y,m,d)` (UTC midnight on Vercel).
- * - Yahoo chart: raw provider unix timestamps retained (often exchange open / UTC midnight).
- * - CoinGecko: normalized to `dateKey + T00:00:00Z`.
+ * Integrity (Correction G):
+ * - Reject duplicate session keys in required windows (including equal-close duplicates).
+ * - Reject invalid dates and non-finite / non-positive required closes.
+ * - Reject non-finite required returns in the bounded window.
+ * - Do not silently drop malformed rows before duplicate detection.
  */
 
 import { formatISO } from 'date-fns';
-import type { MarketDataPoint } from './types';
+import type { GhostRegimeRow, MarketDataPoint } from './types';
 import { MARKET_SYMBOLS, VAMS_MIN_OBSERVATIONS_AT_ASOF } from './config';
 import { getDataForSymbol, hasSufficientData, TR_21, TR_63 } from './dataWindows';
 import { isIsoCalendarDate } from './usEquityCalendar';
@@ -51,6 +50,10 @@ export type TargetSessionFailureReason =
   | 'invalid_target_session'
   | 'missing_session_observation'
   | 'ambiguous_session_observation'
+  | 'invalid_session_observation'
+  | 'duplicate_session_observation'
+  | 'invalid_history_observation'
+  | 'duplicate_history_observation'
   | 'insufficient_history'
   | 'future_or_mismatched_candidate'
   | 'asof_regression'
@@ -70,15 +73,10 @@ export function marketPointDateKey(date: Date): string {
   return date.toISOString().split('T')[0];
 }
 
-/**
- * Inclusive upper bound for scheduled target-session compute/validation filters.
- * All observations whose UTC date key is `sessionDate` satisfy `date <= this`.
- */
 export function targetSessionInclusiveEnd(sessionDate: string): Date {
   return new Date(`${sessionDate}T23:59:59.999Z`);
 }
 
-/** @deprecated Use targetSessionInclusiveEnd — kept as alias for call sites. */
 export function targetSessionAsDate(sessionDate: string): Date {
   return targetSessionInclusiveEnd(sessionDate);
 }
@@ -91,9 +89,22 @@ export function filterMarketDataOnOrBeforeSession(
   return marketData.filter((row) => row.date.getTime() <= end.getTime());
 }
 
+export function isValidRequiredPrice(close: number): boolean {
+  return typeof close === 'number' && Number.isFinite(close) && close > 0;
+}
+
+export function isValidObservationDate(date: Date): boolean {
+  // Duck-type: test Date subclassing (frozen clocks) must not reject real Date instances.
+  return (
+    date != null &&
+    typeof (date as Date).getTime === 'function' &&
+    Number.isFinite((date as Date).getTime())
+  );
+}
+
 /**
  * Resolve the single required observation for a symbol on the target session date key.
- * Rejects missing, non-finite, or ambiguous disagreeing duplicates.
+ * Rejects duplicates (including equal closes), invalid dates, and invalid prices.
  */
 export function resolveTargetSessionObservation(
   marketData: MarketDataPoint[],
@@ -101,19 +112,24 @@ export function resolveTargetSessionObservation(
   sessionDate: string
 ):
   | { ok: true; point: MarketDataPoint }
-  | { ok: false; reason: 'missing' | 'ambiguous' } {
-  const matches = getDataForSymbol(marketData, symbol).filter(
-    (row) => marketPointDateKey(row.date) === sessionDate && Number.isFinite(row.close)
+  | { ok: false; reason: 'missing' | 'duplicate' | 'invalid' } {
+  const sameKey = getDataForSymbol(marketData, symbol).filter(
+    (row) => isValidObservationDate(row.date) && marketPointDateKey(row.date) === sessionDate
   );
-  if (matches.length === 0) return { ok: false, reason: 'missing' };
-  const close0 = matches[0].close;
-  for (let i = 1; i < matches.length; i += 1) {
-    if (matches[i].close !== close0) {
-      return { ok: false, reason: 'ambiguous' };
-    }
+
+  if (sameKey.length === 0) {
+    return { ok: false, reason: 'missing' };
   }
-  // Prefer the latest timestamp among agreeing duplicates (still same session key).
-  const point = matches.reduce((a, b) => (a.date.getTime() >= b.date.getTime() ? a : b));
+  if (sameKey.length > 1) {
+    return { ok: false, reason: 'duplicate' };
+  }
+  const point = sameKey[0];
+  if (!isValidRequiredPrice(point.close)) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (point.returns !== undefined && point.returns !== null && !Number.isFinite(point.returns)) {
+    return { ok: false, reason: 'invalid' };
+  }
   return { ok: true, point };
 }
 
@@ -131,9 +147,6 @@ export function getLatestDateKey(marketData: MarketDataPoint[], symbol: string):
   return marketPointDateKey(rows[rows.length - 1].date);
 }
 
-/**
- * Minimum latest date-key across symbols, after applying the session inclusive bound.
- */
 export function computeAsofDateKeyThroughSession(
   marketData: MarketDataPoint[],
   symbols: readonly string[],
@@ -151,12 +164,95 @@ export function computeAsofDateKeyThroughSession(
 }
 
 /**
- * Validate that fetched market data can support publishing the intended target session.
- * Does not mutate model math — only publication eligibility.
- *
- * @param allowSameDateRecovery when true, a persisted tip already on the target date
- *   (stale/schema recovery) is allowed; otherwise same-date is rejected as duplicate.
+ * Ensure bounded mandatory history has unique session keys and valid prices/returns.
+ * Duplicate or malformed rows must not inflate observation sufficiency.
  */
+export function validateBoundedSeriesIntegrity(
+  marketData: MarketDataPoint[],
+  sessionDate: string,
+  symbols: readonly string[]
+): { ok: true } | { ok: false; reason: TargetSessionFailureReason; symbols: string[]; detail: string } {
+  const bounded = filterMarketDataOnOrBeforeSession(marketData, sessionDate);
+  const bad: string[] = [];
+  const details: string[] = [];
+
+  for (const symbol of symbols) {
+    const rows = getDataForSymbol(bounded, symbol);
+    const seen = new Map<string, number>();
+    for (const row of rows) {
+      if (!isValidObservationDate(row.date)) {
+        bad.push(symbol);
+        details.push(`${symbol}:invalid_date`);
+        break;
+      }
+      if (!isValidRequiredPrice(row.close)) {
+        bad.push(symbol);
+        details.push(`${symbol}:invalid_price`);
+        break;
+      }
+      if (row.returns !== undefined && row.returns !== null && !Number.isFinite(row.returns)) {
+        bad.push(symbol);
+        details.push(`${symbol}:invalid_return`);
+        break;
+      }
+      const key = marketPointDateKey(row.date);
+      if (!isIsoCalendarDate(key)) {
+        bad.push(symbol);
+        details.push(`${symbol}:invalid_date_key`);
+        break;
+      }
+      seen.set(key, (seen.get(key) ?? 0) + 1);
+    }
+    for (const [key, count] of seen) {
+      if (count > 1) {
+        bad.push(symbol);
+        details.push(`${symbol}:duplicate_key:${key}`);
+        break;
+      }
+    }
+  }
+
+  if (bad.length > 0) {
+    const isDup = details.some((d) => d.includes('duplicate_key'));
+    return {
+      ok: false,
+      reason: isDup ? 'duplicate_history_observation' : 'invalid_history_observation',
+      symbols: [...new Set(bad)].sort(),
+      detail: details.join(','),
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Matches LocalFileAdapter / BlobStorageAdapter append dedupe: last history row with
+ * same date + engine version causes append skip while writeLatest would still replace tip.
+ */
+export function wouldSkipHistoryAppend(
+  history: GhostRegimeRow[],
+  row: Pick<GhostRegimeRow, 'date' | 'row_engine_version'>
+): boolean {
+  if (history.length === 0) return false;
+  const last = history[history.length - 1];
+  return last.date === row.date && last.row_engine_version === row.row_engine_version;
+}
+
+export function persistedSnapshotIdentity(
+  row: Pick<
+    GhostRegimeRow,
+    'date' | 'row_engine_version' | 'row_build_commit' | 'row_computed_at_utc' | 'stale'
+  > | null
+): string | null {
+  if (!row) return null;
+  return [
+    row.date,
+    row.row_engine_version ?? '',
+    row.row_build_commit ?? '',
+    row.row_computed_at_utc ?? '',
+    row.stale === true ? 'stale' : 'ok',
+  ].join('|');
+}
+
 export function validateTargetSessionCompleteness(args: {
   marketData: MarketDataPoint[];
   targetSessionDate: string;
@@ -187,22 +283,34 @@ export function validateTargetSessionCompleteness(args: {
   }
 
   const missingSymbols: string[] = [];
-  const ambiguousSymbols: string[] = [];
+  const duplicateSymbols: string[] = [];
+  const invalidSymbols: string[] = [];
   for (const symbol of mandatory) {
     const resolved = resolveTargetSessionObservation(args.marketData, symbol, target);
     if (!resolved.ok) {
-      if (resolved.reason === 'ambiguous') ambiguousSymbols.push(symbol);
+      if (resolved.reason === 'duplicate') duplicateSymbols.push(symbol);
+      else if (resolved.reason === 'invalid') invalidSymbols.push(symbol);
       else missingSymbols.push(symbol);
     }
   }
-  if (ambiguousSymbols.length > 0) {
+  if (duplicateSymbols.length > 0) {
     return {
       ok: false,
       targetSessionDate: target,
       candidateAsofDate: null,
-      missingSymbols: [...new Set(ambiguousSymbols)].sort(),
-      reason: 'ambiguous_session_observation',
-      detail: `ambiguous_observation_for_${target}`,
+      missingSymbols: [...new Set(duplicateSymbols)].sort(),
+      reason: 'duplicate_session_observation',
+      detail: `duplicate_observation_for_${target}`,
+    };
+  }
+  if (invalidSymbols.length > 0) {
+    return {
+      ok: false,
+      targetSessionDate: target,
+      candidateAsofDate: null,
+      missingSymbols: [...new Set(invalidSymbols)].sort(),
+      reason: 'invalid_session_observation',
+      detail: `invalid_observation_for_${target}`,
     };
   }
   if (missingSymbols.length > 0) {
@@ -217,6 +325,18 @@ export function validateTargetSessionCompleteness(args: {
       missingSymbols: [...new Set(missingSymbols)].sort(),
       reason: 'missing_session_observation',
       detail: `missing_observation_for_${target}`,
+    };
+  }
+
+  const integrity = validateBoundedSeriesIntegrity(args.marketData, target, mandatory);
+  if (!integrity.ok) {
+    return {
+      ok: false,
+      targetSessionDate: target,
+      candidateAsofDate: target,
+      missingSymbols: integrity.symbols,
+      reason: integrity.reason,
+      detail: integrity.detail,
     };
   }
 
@@ -248,7 +368,6 @@ export function validateTargetSessionCompleteness(args: {
     };
   }
 
-  // Candidate as-of after excluding later-session bars must equal the target.
   const candidate = computeAsofDateKeyThroughSession(
     args.marketData,
     TARGET_SESSION_CORE_SYMBOLS,
@@ -265,13 +384,8 @@ export function validateTargetSessionCompleteness(args: {
     };
   }
 
-  // Later-session bars may exist in the fetch window; they must not participate in candidate as-of
-  // (already excluded via bound). Require every mandatory series' bounded latest is the target.
   for (const symbol of mandatory) {
-    const boundedLatest = getLatestDateKey(
-      filterMarketDataOnOrBeforeSession(args.marketData, target),
-      symbol
-    );
+    const boundedLatest = getLatestDateKey(bounded, symbol);
     if (boundedLatest !== target) {
       return {
         ok: false,
