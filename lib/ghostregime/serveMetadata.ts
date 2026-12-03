@@ -3,15 +3,57 @@
  */
 
 import { formatISO, parseISO, differenceInCalendarDays } from 'date-fns';
-import type { GhostRegimeRow, GhostRegimeServeMetadata, GhostRegimeEtfProviderRoutingSummary } from './types';
+import type {
+  GhostRegimeRow,
+  GhostRegimeServeMetadata,
+  GhostRegimeEtfProviderRoutingSummary,
+  GhostRegimeSessionStatus,
+} from './types';
 import type { ProviderDiagnostics } from './marketData';
 import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from './marketstackEod';
+import {
+  compareIsoDates,
+  resolveLatestEligibleUsEquitySession,
+} from './usEquityCalendar';
 
 /** Calendar days from market snapshot date to this request's run date (UTC date). */
 export function computeMarketSnapshotLagDays(runDateUtc: Date, snapshotDateStr: string): number {
   const runDay = parseISO(`${formatISO(runDateUtc, { representation: 'date' })}T12:00:00.000Z`);
   const snapDay = parseISO(`${snapshotDateStr}T12:00:00.000Z`);
   return differenceInCalendarDays(runDay, snapDay);
+}
+
+export function deriveSessionStatus(
+  persistedDate: string,
+  eligibleSessionDate: string | null | undefined,
+  calendarUnavailable = false
+): GhostRegimeSessionStatus {
+  if (calendarUnavailable) return 'calendar_unavailable';
+  if (eligibleSessionDate == null) return 'no_eligible_session';
+  const cmp = compareIsoDates(persistedDate, eligibleSessionDate);
+  if (cmp > 0) return 'future_dated';
+  if (cmp === 0) return 'session_current';
+  return 'session_behind';
+}
+
+export function resolveSessionFreshnessFields(
+  runDateUtc: Date,
+  persistedDate: string
+): {
+  latest_eligible_session: string | null;
+  session_status: GhostRegimeSessionStatus;
+} {
+  const eligible = resolveLatestEligibleUsEquitySession(runDateUtc);
+  if (!eligible.ok && eligible.reason === 'calendar_unsupported') {
+    return {
+      latest_eligible_session: null,
+      session_status: 'calendar_unavailable',
+    };
+  }
+  return {
+    latest_eligible_session: eligible.sessionDate,
+    session_status: deriveSessionStatus(persistedDate, eligible.sessionDate, false),
+  };
 }
 
 export function extractRefreshErrorSummary(pd?: ProviderDiagnostics): string | undefined {
@@ -83,7 +125,7 @@ export function buildEtfProviderRoutingSummary(
 
 export function buildServeMetadata(input: {
   runDateUtc: Date;
-  row: Pick<GhostRegimeRow, 'date'>;
+  row: Pick<GhostRegimeRow, 'date' | 'stale'>;
   force: boolean;
   scheduled?: boolean;
   refresh_outcome: GhostRegimeServeMetadata['refresh_outcome'];
@@ -91,6 +133,8 @@ export function buildServeMetadata(input: {
   stale_reason?: string;
   providerDiagnostics?: ProviderDiagnostics;
   persist_rejected_reason?: string;
+  latest_eligible_session?: string | null;
+  session_status?: GhostRegimeSessionStatus;
 }): GhostRegimeServeMetadata {
   const runStr = formatISO(input.runDateUtc, { representation: 'date' });
   const snap = input.row.date;
@@ -99,6 +143,20 @@ export function buildServeMetadata(input: {
     : input.force
       ? 'force'
       : 'read';
+
+  const sessionFields =
+    input.latest_eligible_session !== undefined || input.session_status !== undefined
+      ? {
+          latest_eligible_session:
+            input.latest_eligible_session !== undefined
+              ? input.latest_eligible_session
+              : resolveSessionFreshnessFields(input.runDateUtc, snap).latest_eligible_session,
+          session_status:
+            input.session_status ??
+            resolveSessionFreshnessFields(input.runDateUtc, snap).session_status,
+        }
+      : resolveSessionFreshnessFields(input.runDateUtc, snap);
+
   return {
     run_date_utc: runStr,
     latest_snapshot_date: snap,
@@ -110,6 +168,9 @@ export function buildServeMetadata(input: {
     stale_reason: input.stale_reason,
     refresh_error_summary: extractRefreshErrorSummary(input.providerDiagnostics),
     etf_provider_routing: buildEtfProviderRoutingSummary(input.providerDiagnostics),
+    latest_eligible_session: sessionFields.latest_eligible_session,
+    session_status: sessionFields.session_status,
+    computation_valid: input.row.stale !== true,
   };
 }
 
@@ -125,6 +186,8 @@ export function attachServeMetadata(
     stale_reason?: string;
     providerDiagnostics?: ProviderDiagnostics;
     persist_rejected_reason?: string;
+    latest_eligible_session?: string | null;
+    session_status?: GhostRegimeSessionStatus;
   }
 ): GhostRegimeRow {
   return {
@@ -139,6 +202,8 @@ export function attachServeMetadata(
       stale_reason: args.stale_reason,
       providerDiagnostics: args.providerDiagnostics,
       persist_rejected_reason: args.persist_rejected_reason,
+      latest_eligible_session: args.latest_eligible_session,
+      session_status: args.session_status,
     }),
   };
 }

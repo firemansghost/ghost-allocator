@@ -1,16 +1,16 @@
 ﻿# HANDOFF
 
-## Last Session Summary (2026-12-02 — GR2-1B.1 GhostRegime workflow verification)
-GR2-1A recovery accepted. Live tip is **2026-12-01** / `ghostregime-v1.0.4` / DEFLATION / RISK OFF. GR2-1B.1 adds bounded public publication verification to `.github/workflows/ghostregime-daily.yml` via `scripts/ghostregime/verify-publication.mjs`, fails closed on missing seed/cron secret, and documents verification classifications in the GhostRegime runbook.
+## Last Session Summary (2026-12-02 — GR2-1B.2 session-aware daily processing)
+GR2-1A/GR2-1B.1 accepted. Live tip still **2026-12-01** / `ghostregime-v1.0.4`. GR2-1B.2 replaces four-day scheduled skip with completed US equity session eligibility, fixes zero-score schema truthiness, aligns cron to `30 3 * * 2-6`, and exposes session freshness beside calendar age. Model math unchanged. Draft PR only.
 
-**Do not** treat a green refresh step alone as verified publication. **Do not** dispatch production refresh from this PR. Next candidate scope: GR2-1B.2 (see PR / GR2-1B.1 report) — still operational hardening, not model research.
+**Do not** merge, dispatch, or start GR2-1B.3 from this PR. First natural post-PR-200 scheduled run remains a separate observational checkpoint.
 
 ## Priority for Next Session
-1. Review/merge GR2-1B.1 draft PR after independent review.
-2. Observe next scheduled/manual run for verification summary fields (no force refresh unless authorized).
-3. Keep deferred findings out of scope until separately authorized.
+1. Independent review of GR2-1B.2 draft PR (session-aware refresh).
+2. Observe first natural post-PR-200 scheduled run read-only when it occurs.
+3. Keep deferred findings (backfill, Marketstack env cleanup, provider routing) out of scope until authorized.
 4. GhostRegime remains **KEEP CURRENT** / `ghostregime-v1.0.4`. No R7/R8 / GhostMatrix / GhostMomentum.
-5. Vercel path classification remains path-based; `scripts/**` and `lib/**` changes **BUILD**.
+5. Vercel path classification remains path-based; `lib/**`, `app/**`, `.github/workflows/**` + docs → **BUILD**.
 
 ---
 

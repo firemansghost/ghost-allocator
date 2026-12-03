@@ -7,6 +7,7 @@ import { formatISO, parseISO, isBefore } from 'date-fns';
 import type {
   GhostRegimeRow,
   GhostRegimeServeMetadata,
+  GhostRegimeSessionStatus,
   MarketDataPoint,
   SatelliteData,
   RegimeType,
@@ -33,7 +34,7 @@ import {
 import { computeAllVamsStates, computeVamsScore } from './vams';
 import { computeAllocations } from './allocations';
 import { detectFlipWatch, priorUniqueTradingRegime } from './flipWatch';
-import { getStorageAdapter } from './persistence';
+import { getStorageAdapter, scheduledHistoryBlocksPersist } from './persistence';
 import {
   getDataForSymbol,
   calculateTR,
@@ -57,6 +58,13 @@ import {
   evaluateScheduledRefreshPreflight,
   isPersistedRowSchemaOutdated,
 } from './scheduledRefresh';
+import {
+  filterMarketDataOnOrBeforeSession,
+  persistedSnapshotIdentity,
+  targetSessionInclusiveEnd,
+  validateTargetSessionCompleteness,
+  wouldSkipHistoryAppend,
+} from './targetSession';
 
 /** Structured fields attached to stale rows and NOT_READY errors for observability */
 function buildStaleObservationPayload(
@@ -422,7 +430,26 @@ export async function getGhostRegimeToday(
 
   // Try to read from storage first
   const storage = getStorageAdapter();
-  const latest = await storage.readLatest();
+  // Scheduled publication uses strict tip reads (missing ≠ read failure).
+  // Public / force / debug keep permissive readLatest to avoid contract churn.
+  let latest: GhostRegimeRow | null;
+  if (scheduledRefresh && !includeDebug && !force) {
+    const tip = await storage.readLatestStrict();
+    if (tip.status === 'error') {
+      const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+        diagnostics?: Record<string, unknown>;
+      };
+      notReadyError.diagnostics = {
+        stale_reason: 'STORAGE_LATEST_READ_FAILED',
+        storage_read_reason: tip.reason,
+        asof_date_attempted: null,
+      };
+      throw notReadyError;
+    }
+    latest = tip.status === 'ok' ? tip.row : null;
+  } else {
+    latest = await storage.readLatest();
+  }
 
   // R2: ordinary public read is persisted-state only — never a refresh trigger
   if (!includeDebug && !force && !scheduledRefresh) {
@@ -454,9 +481,62 @@ export async function getGhostRegimeToday(
     throw notReadyError;
   }
 
-  // Scheduled cron: skip market fetch when persisted latest passes health-aligned preflight
+  // Scheduled cron: session-aware preflight (completed US equity session, not 4-day age gate)
+  let scheduledTargetSession: string | null = null;
+  let scheduledAllowSameDateRecovery = false;
   if (scheduledRefresh && !includeDebug && !force) {
     const preflight = evaluateScheduledRefreshPreflight(latest, runDateUtc);
+    scheduledTargetSession = preflight.eligibleSessionDate ?? null;
+    scheduledAllowSameDateRecovery = preflight.allowSameDateRecovery === true;
+
+    if (preflight.failClosedWithoutFetch) {
+      const staleReason =
+        preflight.denyReason === 'future_dated_persisted'
+          ? 'FUTURE_DATED_PERSISTED'
+          : preflight.denyReason === 'calendar_unsupported'
+            ? 'CALENDAR_UNSUPPORTED'
+            : preflight.denyReason === 'invalid_persisted_date'
+              ? 'INVALID_PERSISTED_DATE'
+              : preflight.denyReason === 'no_eligible_session'
+                ? 'NO_ELIGIBLE_SESSION'
+                : 'SCHEDULED_PREFLIGHT_FAIL_CLOSED';
+
+      if (latest) {
+        return attachServeMetadata(
+          {
+            ...latest,
+            run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+            data_source: 'persisted',
+            stale: true,
+            stale_reason: staleReason,
+            engine_version: MODEL_VERSION,
+            build_commit:
+              process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_BUILD_COMMIT || 'unknown',
+          },
+          {
+            runDateUtc,
+            force: false,
+            scheduled: true,
+            refresh_outcome: 'scheduled_stale_carry_forward',
+            persisted_snapshot_preserved: true,
+            stale_reason: staleReason,
+            latest_eligible_session: preflight.eligibleSessionDate ?? null,
+            session_status: preflight.sessionStatus as GhostRegimeSessionStatus | undefined,
+          }
+        );
+      }
+
+      const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+        diagnostics?: Record<string, unknown>;
+      };
+      notReadyError.diagnostics = {
+        stale_reason: staleReason,
+        asof_date_attempted: preflight.eligibleSessionDate ?? null,
+        scheduled_preflight_deny: preflight.denyReason,
+      };
+      throw notReadyError;
+    }
+
     if (preflight.shouldSkipFetch && latest) {
       return attachServeMetadata(
         {
@@ -473,8 +553,46 @@ export async function getGhostRegimeToday(
           scheduled: true,
           refresh_outcome: 'scheduled_served_persisted_no_fetch',
           persisted_snapshot_preserved: true,
+          latest_eligible_session: preflight.eligibleSessionDate ?? null,
+          session_status: preflight.sessionStatus as GhostRegimeSessionStatus | undefined,
         }
       );
+    }
+
+    // All scheduled computation paths require an explicitly resolved eligible session.
+    if (!scheduledTargetSession) {
+      if (latest) {
+        return attachServeMetadata(
+          {
+            ...latest,
+            run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+            data_source: 'persisted',
+            stale: true,
+            stale_reason: 'NO_ELIGIBLE_SESSION',
+            engine_version: MODEL_VERSION,
+            build_commit:
+              process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_BUILD_COMMIT || 'unknown',
+          },
+          {
+            runDateUtc,
+            force: false,
+            scheduled: true,
+            refresh_outcome: 'scheduled_stale_carry_forward',
+            persisted_snapshot_preserved: true,
+            stale_reason: 'NO_ELIGIBLE_SESSION',
+            latest_eligible_session: null,
+            session_status: 'no_eligible_session',
+          }
+        );
+      }
+      const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+        diagnostics?: Record<string, unknown>;
+      };
+      notReadyError.diagnostics = {
+        stale_reason: 'NO_ELIGIBLE_SESSION',
+        asof_date_attempted: null,
+      };
+      throw notReadyError;
     }
   }
 
@@ -510,7 +628,7 @@ export async function getGhostRegimeToday(
     firstFetchEnd = endDate;
 
     const allSymbols = Object.values(MARKET_SYMBOLS);
-    const marketData = await defaultMarketDataProvider.getHistoricalPrices(
+    let marketData = await defaultMarketDataProvider.getHistoricalPrices(
       allSymbols,
       startDate,
       endDate
@@ -575,11 +693,11 @@ export async function getGhostRegimeToday(
     }
 
     // Compute asof_date as minimum of last available dates across core instruments
-    const asofDate = computeAsofDate(marketData, coreSymbols);
+    let asofDate = computeAsofDate(marketData, coreSymbols);
     firstAsofDate = asofDate;
     
     // Check core symbol status and build diagnostics
-    const diagnostics = checkCoreSymbolStatus(marketData, asofDate, providerDiagnostics);
+    let diagnostics = checkCoreSymbolStatus(marketData, asofDate, providerDiagnostics);
     firstDiagnostics = diagnostics;
     
     // VAMS history check is now handled in checkCoreSymbolStatus (requires ≥400 obs)
@@ -615,10 +733,14 @@ export async function getGhostRegimeToday(
           {
             runDateUtc,
             force,
-            refresh_outcome: 'stale_carry_forward_blob_unchanged',
+            scheduled: scheduledRefresh,
+            refresh_outcome: scheduledRefresh
+              ? 'scheduled_stale_carry_forward'
+              : 'stale_carry_forward_blob_unchanged',
             persisted_snapshot_preserved: true,
             stale_reason: staleReason,
             providerDiagnostics,
+            latest_eligible_session: scheduledTargetSession,
           }
         );
       }
@@ -642,13 +764,116 @@ export async function getGhostRegimeToday(
       throw notReadyError;
     }
 
+    // Scheduled computation: require the intended eligible session — no silent prior-session publish.
+    if (scheduledRefresh && !includeDebug && !force && scheduledTargetSession) {
+      const targetCheck = validateTargetSessionCompleteness({
+        marketData,
+        targetSessionDate: scheduledTargetSession,
+        latestPersistedDate: latest?.date ?? null,
+        allowSameDateRecovery: scheduledAllowSameDateRecovery,
+      });
+      if (!targetCheck.ok) {
+        const staleReason =
+          targetCheck.reason === 'missing_session_observation' ||
+          targetCheck.reason === 'future_or_mismatched_candidate' ||
+          targetCheck.reason === 'ambiguous_session_observation' ||
+          targetCheck.reason === 'duplicate_session_observation' ||
+          targetCheck.reason === 'invalid_session_observation' ||
+          targetCheck.reason === 'duplicate_history_observation' ||
+          targetCheck.reason === 'invalid_history_observation'
+            ? 'TARGET_SESSION_INCOMPLETE'
+            : targetCheck.reason === 'insufficient_history'
+              ? 'INSUFFICIENT_HISTORY'
+              : targetCheck.reason === 'duplicate_or_not_newer'
+                ? 'TARGET_SESSION_ALREADY_PERSISTED'
+                : targetCheck.reason === 'asof_regression'
+                  ? 'ASOF_REGRESSION'
+                  : 'TARGET_SESSION_INCOMPLETE';
+        if (latest) {
+          return attachServeMetadata(
+            {
+              ...latest,
+              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              stale: true,
+              stale_reason: staleReason,
+              missing_core_symbols:
+                targetCheck.missingSymbols.length > 0
+                  ? targetCheck.missingSymbols
+                  : diagnostics.missingSymbols,
+              core_symbol_status: diagnostics.status,
+              core_proxy_used: diagnostics.proxies,
+              data_source: 'persisted',
+              engine_version: MODEL_VERSION,
+              build_commit:
+                process.env.VERCEL_GIT_COMMIT_SHA ||
+                process.env.NEXT_PUBLIC_BUILD_COMMIT ||
+                'unknown',
+              ...buildStaleObservationPayload(
+                diagnostics,
+                providerDiagnostics,
+                asofDate,
+                startDate,
+                endDate,
+                staleReason
+              ),
+              stale_detail: [
+                `target_session=${scheduledTargetSession}`,
+                `candidate_asof=${targetCheck.candidateAsofDate ?? 'null'}`,
+                targetCheck.detail,
+              ]
+                .filter(Boolean)
+                .join('; '),
+            },
+            {
+              runDateUtc,
+              force: false,
+              scheduled: true,
+              refresh_outcome: 'scheduled_stale_carry_forward',
+              persisted_snapshot_preserved: true,
+              stale_reason: staleReason,
+              providerDiagnostics,
+              latest_eligible_session: scheduledTargetSession,
+              session_status: 'session_behind',
+            }
+          );
+        }
+        const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+          diagnostics?: Record<string, unknown>;
+        };
+        notReadyError.diagnostics = {
+          asof_date_attempted: scheduledTargetSession,
+          missing_core_symbols: targetCheck.missingSymbols,
+          core_symbol_status: diagnostics.status,
+          stale_reason: staleReason,
+          ...buildStaleObservationPayload(
+            diagnostics,
+            providerDiagnostics,
+            asofDate,
+            startDate,
+            endDate,
+            staleReason
+          ),
+        };
+        throw notReadyError;
+      }
+
+      // Inclusive UTC-day end so validation-accepted target-day bars (incl. after noon) reach compute.
+      // Bound the dataset so calculation windows match the validated observation set (no later-session bars).
+      asofDate = targetSessionInclusiveEnd(scheduledTargetSession);
+      marketData = filterMarketDataOnOrBeforeSession(marketData, scheduledTargetSession);
+      firstMarketData = marketData;
+      firstAsofDate = asofDate;
+      diagnostics = checkCoreSymbolStatus(marketData, asofDate, providerDiagnostics);
+      firstDiagnostics = diagnostics;
+    }
+
     // Schema guard: Check if persisted row is outdated (missing required modern fields)
     const isRowOutdated = isPersistedRowSchemaOutdated;
 
-    // Check if we already have data for this asof_date
-    // Skip persisted rows if debug mode or force mode is enabled (force fresh computation)
-    if (!includeDebug && !force && latest) {
-      // Check if row is outdated
+    // Force/debug-adjacent public compute path: same-date reuse after fetch.
+    // Scheduled path must NOT use served_persisted_snapshot (not a PR #200 scheduled success outcome).
+    // If scheduled fetched, it either recomputes+persists or fails closed with stale carry-forward.
+    if (!includeDebug && !force && !scheduledRefresh && latest) {
       if (isRowOutdated(latest)) {
         // Row is outdated - will recompute below
       } else {
@@ -656,19 +881,15 @@ export async function getGhostRegimeToday(
         const asofDateStr = formatISO(asofDate, { representation: 'date' });
         const latestStr = formatISO(latestDate, { representation: 'date' });
         
-        // If we have data for this asof_date and it's not stale, return it
-        // Preserve row metadata (do not overwrite with current deploy info)
         if (latestStr === asofDateStr && !latest.stale) {
           return attachServeMetadata(
             {
               ...latest,
-              run_date_utc: formatISO(runDateUtc, { representation: 'date' }), // Update served timestamp
-              core_proxy_used: diagnostics.proxies, // Update proxy info if changed
+              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              core_proxy_used: diagnostics.proxies,
               data_source: 'persisted',
-              // Preserve row metadata (row_computed_at_utc, row_build_commit, row_engine_version)
-              // Add served-time metadata
-              engine_version: MODEL_VERSION, // Current deploy version
-              build_commit: process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_BUILD_COMMIT || 'unknown', // Current deploy commit
+              engine_version: MODEL_VERSION,
+              build_commit: process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_BUILD_COMMIT || 'unknown',
             },
             {
               runDateUtc,
@@ -697,7 +918,51 @@ export async function getGhostRegimeToday(
     // Prior unique persisted trading snapshot (not blindly latest.regime).
     // History lookup is compute-path only — ordinary public GET never reaches here.
     const asofDateStr = formatISO(asofDate, { representation: 'date' });
-    const history = await storage.readHistory();
+    let history: GhostRegimeRow[];
+    if (scheduledRefresh && !includeDebug && !force) {
+      const histRead = await storage.readHistoryStrict();
+      if (histRead.status === 'error') {
+        if (latest) {
+          return attachServeMetadata(
+            {
+              ...latest,
+              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              stale: true,
+              stale_reason: 'STORAGE_HISTORY_READ_FAILED',
+              data_source: 'persisted',
+              engine_version: MODEL_VERSION,
+              build_commit:
+                process.env.VERCEL_GIT_COMMIT_SHA ||
+                process.env.NEXT_PUBLIC_BUILD_COMMIT ||
+                'unknown',
+              stale_detail: histRead.reason,
+            },
+            {
+              runDateUtc,
+              force: false,
+              scheduled: true,
+              refresh_outcome: 'scheduled_stale_carry_forward',
+              persisted_snapshot_preserved: true,
+              stale_reason: 'STORAGE_HISTORY_READ_FAILED',
+              providerDiagnostics,
+              latest_eligible_session: scheduledTargetSession,
+            }
+          );
+        }
+        const notReadyError = new Error('GHOSTREGIME_NOT_READY') as Error & {
+          diagnostics?: Record<string, unknown>;
+        };
+        notReadyError.diagnostics = {
+          stale_reason: 'STORAGE_HISTORY_READ_FAILED',
+          storage_read_reason: histRead.reason,
+          asof_date_attempted: scheduledTargetSession,
+        };
+        throw notReadyError;
+      }
+      history = histRead.status === 'ok' ? histRead.rows : [];
+    } else {
+      history = await storage.readHistory();
+    }
     const historyForFlip = latest != null ? [...history, latest] : history;
     const previousRegime = priorUniqueTradingRegime(historyForFlip, asofDateStr);
 
@@ -800,7 +1065,51 @@ export async function getGhostRegimeToday(
     if (!row.stale && !includeDebug) {
       const { data_source, force_enabled, debug_enabled, build_commit, engine_version, ...persistableRow } = row;
 
-      const persistReject = getPersistSnapshotRejection(persistableRow);
+      // Scheduled: fresh tip reread + history consistency immediately before persistence.
+      // Final reread reduces race risk but is not an atomic / transactional concurrency guarantee.
+      if (scheduledRefresh && scheduledTargetSession) {
+        const freshTip = await storage.readLatestStrict();
+        if (freshTip.status === 'error') {
+          persistRejectedReason = `storage_latest_read_failed:${freshTip.reason}`;
+        } else {
+          const freshLatest = freshTip.status === 'ok' ? freshTip.row : null;
+          const initialIdentity = persistedSnapshotIdentity(latest);
+          const freshIdentity = persistedSnapshotIdentity(freshLatest);
+          if (initialIdentity !== freshIdentity) {
+            persistRejectedReason = 'concurrent_latest_identity_changed';
+          } else if (persistableRow.date !== scheduledTargetSession) {
+            persistRejectedReason = `target_session_mismatch:${persistableRow.date}!=${scheduledTargetSession}`;
+          } else if (freshLatest?.date && freshLatest.date > scheduledTargetSession) {
+            persistRejectedReason = `asof_regression:${freshLatest.date}>${scheduledTargetSession}`;
+          } else if (
+            freshLatest?.date === scheduledTargetSession &&
+            !scheduledAllowSameDateRecovery &&
+            freshLatest.stale !== true &&
+            !isPersistedRowSchemaOutdated(freshLatest)
+          ) {
+            persistRejectedReason = 'duplicate_valid_target_session';
+          } else {
+            const histNow = await storage.readHistoryStrict();
+            if (histNow.status === 'error') {
+              persistRejectedReason = `storage_history_read_failed:${histNow.reason}`;
+            } else {
+              const historyNow = histNow.status === 'ok' ? histNow.rows : [];
+              const historyBlock = scheduledHistoryBlocksPersist(historyNow, persistableRow);
+              if (historyBlock) {
+                persistRejectedReason = historyBlock;
+              } else if (wouldSkipHistoryAppend(historyNow, persistableRow)) {
+                persistRejectedReason =
+                  'history_same_date_engine_exists_recovery_requires_operator_authorization';
+              }
+            }
+          }
+        }
+      }
+
+      const persistReject =
+        persistRejectedReason != null
+          ? persistRejectedReason
+          : getPersistSnapshotRejection(persistableRow);
       if (persistReject === null) {
         await storage.writeLatest(persistableRow);
         await storage.appendToHistory(persistableRow);

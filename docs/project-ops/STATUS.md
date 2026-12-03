@@ -1,13 +1,13 @@
 ﻿# STATUS
 
-## Current State (GhostRegime — 2026-12-02 GR2-1B.1 workflow verification hardening)
+## Current State (GhostRegime — 2026-12-02 GR2-1B.2 session-aware refresh)
 **ACTIVE CHECKPOINT (GhostRegime operational)**
 
-GR2-1A operational recovery is **accepted (GO)**. GhostRegime Daily Refresh is **active** under engine `ghostregime-v1.0.4`. Recovery run `46910523758` persisted market date **2026-12-01** (`scheduled_recomputed_and_persisted`); public tip reconciled to DEFLATION / RISK OFF / 15 / 0 / 2.5 / 82.5 cash. Marketstack unused.
+GR2-1A recovery and GR2-1B.1 workflow verification hardening are **accepted**. Live tip remains **2026-12-01** / `ghostregime-v1.0.4` / DEFLATION / RISK OFF / 15 / 0 / 2.5 / 82.5 cash. First natural post-PR-200 scheduled execution is still pending observation.
 
-**GR2-1B.1 (this workstream):** harden workflow outcome integrity with bounded read-after-write verification of public `/today` and `/health` (≤120s), fail closed on missing seed/cron secret, and distinguish verification classifications. No model/math/instrument/provider/schedule changes. No production refresh/dispatch in this PR.
+**GR2-1B.2 (this workstream):** replace four-calendar-day scheduled skip with deterministic completed US equity session eligibility; fix zero-valued `infl_total_score_pre_tiebreak` schema truthiness; align cron to `30 3 * * 2-6`; expose session freshness beside calendar age. Model math unchanged (`ghostregime-v1.0.4`). Draft PR only — no merge, dispatch, or live provider calls in this workstream.
 
-Deferred (not this PR): four-calendar-day preflight vs session processing, Mon–Fri UTC vs US equity sessions, schema truthiness on `infl_total_score_pre_tiebreak`, serve-time freshness contract, historical backfill, Marketstack env cleanup, provider routing, independent heartbeat.
+Deferred: historical backfill, Marketstack env cleanup, provider routing changes, independent heartbeat, GR2-1B.3.
 
 Last updated: 2026-12-02
 

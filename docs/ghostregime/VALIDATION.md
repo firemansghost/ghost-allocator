@@ -43,7 +43,7 @@ Covered by `r2OperationalContainment.test.ts` (auto-discovered by the canonical 
 - debug with no configured cron secret: HTTP 401
 - authorized `debug=1` + `x-ghostregime-cron`: reaches compute, does not persist
 
-Scheduled preflight skip remains in `scheduledRefreshEngine.test.ts`. Provider routing / Marketstack guard tests remain unchanged.
+Session-aware scheduled preflight, US equity calendar eligibility, and target-session completeness are covered by `usEquityCalendar.test.ts`, `scheduledRefresh.test.ts`, `targetSession.test.ts`, and `scheduledRefreshEngine.test.ts` (auto-discovered). Provider routing / Marketstack guard tests remain unchanged.
 
 Deferred R6 product-truth (characterized, not desired invariants):
 
