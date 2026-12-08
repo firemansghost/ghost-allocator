@@ -22,11 +22,14 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
 
 ### Automatic Execution
 
-**Schedule**: **03:30 UTC Tuesday–Saturday** (America/Chicago Mon–Fri evening after US equity close, including Friday’s session).
-- **Cron**: `30 3 * * 2-6` (Tue–Sat UTC ≈ Mon–Fri 21:30 CST / 22:30 CDT)
+**Schedule**: dual cron Tuesday–Saturday UTC (same workflow / same `refresh=scheduled` path; not a second writer).
+- **Primary**: `30 3 * * 2-6` → **03:30 UTC** Tue–Sat ≈ Mon–Fri **21:30 CST / 22:30 CDT** (evening after US equity close, including Friday’s session)
+- **Morning recovery**: `30 12 * * 2-6` → **12:30 UTC** Tue–Sat ≈ **06:30 CST / 07:30 CDT** same morning (retry window after overnight provider incompleteness, especially BTC/Yahoo target-key gaps)
 - **Workflow**: `.github/workflows/ghostregime-daily.yml`
-- **Session policy**: Eligibility is the latest **completed** US core equity session (XNYS calendar: weekends/holidays/exceptional closures excluded, early closes recognized) after conservative multi-provider finalization: `max(official close + 180 minutes, 00:00 UTC on sessionDate+1)`. The UTC-day bound covers BTC/Yahoo date-key completion risk when equity+180 falls before end of the UTC calendar day (common in daylight time). Calendar age (`max_age_days = 4` on `/health`) is diagnostic only and does **not** decide whether a new session is processed.
-- **Actions**:
+- **Session policy**: Eligibility is the latest **completed** US core equity session (XNYS calendar: weekends/holidays/exceptional closures excluded, early closes recognized) after conservative multi-provider finalization: `max(official close + 180 minutes, 00:00 UTC on sessionDate+1)`. Both slots resolve the same eligible session until the next session finalizes. The UTC-day bound covers BTC/Yahoo date-key completion risk when equity+180 falls before end of the UTC calendar day (common in daylight time). Calendar age (`max_age_days = 4` on `/health`) is diagnostic only and does **not** decide whether a new session is processed. Dual-cron does **not** backfill skipped intermediate sessions.
+- **Already current**: If the primary run already published the eligible tip, morning recovery should take the scheduled **no-fetch** path (`scheduled_served_persisted_no_fetch`) and still run publication verification — not a second compute.
+- **Notifications**: Keep primary-slot failure notifies. A green morning recovery does **not** mean the primary never failed; treat slots independently when reading Actions summaries / Slack.
+- **Actions** (identical for both slots):
   1. Guard: **fail** the run if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset (`required_configuration_missing` — not a healthy skip)
   2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves persisted snapshot without market fetch when it already matches the eligible session; recomputes when the tip predates that session (including unchanged allocations); preserves last-known-good on incomplete/lagging provider data
   3. **Bounded public publication verification** — poll `/api/ghostregime/today` and `/api/ghostregime/health` under a hard overall deadline of **120 seconds** (requests + body reads + sleeps included; abortable fetches). Require both endpoints to match the expected **persisted-row** identity (`date`, `row_engine_version`, `row_build_commit`, `row_computed_at_utc`). Serving-runtime `build_commit`/`engine_version` are not substitutes for row provenance. Does **not** retry the authenticated refresh.
@@ -105,7 +108,7 @@ For **core US ETF symbols** (SPY, GLD, EEM, HYG, IEF, TIP, TLT, UUP), the durabl
 | **Production** | May remain set | **Unset by default**; `true` only during approved emergency fallback, then unset after Yahoo verified |
 | **Local dev** | Optional for manual tests | Unset by default; `true` only with budget awareness |
 
-**After M2/M3/M4 / GR2-1B.2:** The weekday cron uses **`refresh=scheduled`**. Yahoo ETF fallback runs automatically when Stooq fails (no env flag). Marketstack runs only when Yahoo fails **and** ALLOW is set. Cron skips market fetch when the persisted tip already matches the latest eligible completed US equity session (not when calendar age alone is ≤ 4). Redeploy Production after any env change.
+**After M2/M3/M4 / GR2-1B.2 / morning recovery:** Both weekday crons use **`refresh=scheduled`**. Yahoo ETF fallback runs automatically when Stooq fails (no env flag). Marketstack runs only when Yahoo fails **and** ALLOW is set. Cron skips market fetch when the persisted tip already matches the latest eligible completed US equity session (not when calendar age alone is ≤ 4). Redeploy Production after any env change.
 
 **Where to configure Marketstack (emergency recovery only):** Scheduled cron does **not** enable Marketstack by default. Paid fallback is operator-only via temporary `ALLOW_MARKETSTACK_FALLBACK` — see [MARKETSTACK_OPERATOR_REFRESH.md](./MARKETSTACK_OPERATOR_REFRESH.md). Market data for manual `force=1` runs inside the Vercel deployment.
 
