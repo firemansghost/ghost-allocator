@@ -2,9 +2,15 @@ name: GhostRegime Daily Refresh
 
 on:
   schedule:
-    # 03:30 UTC Tue–Sat ≈ 21:30 America/Chicago Mon–Fri (CST) / 22:30 CDT prior evening.
+    # Primary: 03:30 UTC Tue–Sat ≈ 21:30 America/Chicago Mon–Fri (CST) / 22:30 CDT prior evening.
     # Includes Friday's US equity session; excludes Sunday evening (no Mon 03:30 UTC run).
     - cron: "30 3 * * 2-6"
+    # Morning recovery: 12:30 UTC Tue–Sat ≈ 06:30 CST / 07:30 CDT same morning.
+    # Same scheduled-mode refresh as primary (latest eligible completed US equity session).
+    # Intended to retry after overnight BTC/Yahoo target-key incompleteness; when the tip is
+    # already session_current this slot should take the no-fetch verification path.
+    # Does not backfill skipped intermediate sessions. Same concurrency group as primary.
+    - cron: "30 12 * * 2-6"
   workflow_dispatch:
     inputs:
       force_refresh:
