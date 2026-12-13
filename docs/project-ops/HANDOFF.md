@@ -1,11 +1,25 @@
 ﻿# HANDOFF
 
-## Last Session Summary (2026-12-02 — GR2-1B.2 session-aware daily processing)
+## Resume here · December 13, 2026
+
+Use [current evidence](STATUS.md), [decisions](DECISIONS.md) and the [runbook](../ghostregime/RUNBOOK.md). Older GhostRegime tasks below are historical. PRs 200–202 are merged. Do not repeat recovery or deployment.
+
+1. Recheck main, open PRs, exact heads and changed paths, Vercel alias and public session state. Review [#203](https://github.com/firemansghost/ghost-allocator/pull/203) and [#204](https://github.com/firemansghost/ghost-allocator/pull/204) separately. Require owner approval for merge. Workflow and Markdown-only paths qualify for [SKIP](../VERCEL_DEPLOYMENT_POLICY.md) with valid base evidence. Verify the observed result separately. A preview may build.
+2. Leave the existing Tuesday–Saturday 03:30 and 12:30 UTC workflow and independent read-only monitor intact. Count eligible sessions, actual job times, publication identities, missing sessions and paid use. Four pairs observed. After ten, review morning-only operation if at least nine mornings published by 08:00 Central, all misses are accounted for, no integrity or paid-use breach occurred and holidays, early closes and recovery have been checked. Reassess earlier if a morning fails. No automatic schedule change.
+3. For a missed session, check the workflow guard, actual execution, eligible session, provider outcome, today, health and exact historical row. Distinguish a valid carry-forward from a successful new publication. Stop on identity conflicts, partial writes, duplicate dates, unauthorized costs or unexpected deployments. Do not rerun the writer to resolve read lag. Recovery needs separate authorization.
+4. After data-contract review, prepare GR2-2B source rights, exact endpoints and cost evidence for approval before acquisition. Keep legacy replay out of performance validation. Preserve frozen R7. No model execution or live instrument changes.
+5. Track residual risks separately. Authenticated transport retries can repeat a request. Same-ref concurrency does not serialize every possible writer. Latest/history/meta writes are separate. Public readback alone cannot prove a complete history. Calendar coverage ends in 2027. Check scheduled workflow inactivity before extended maintenance gaps.
+
+Keep other modules parked or maintenance-only. Use isolated branches and direct repository execution where available. Record any alternative test launcher and private fixture skips. No blanket permission expansion.
+
+---
+
+## Archived summary (2026-12-02 — GR2-1B.2 session-aware daily processing)
 GR2-1A/GR2-1B.1 accepted. Live tip still **2026-12-01** / `ghostregime-v1.0.4`. GR2-1B.2 replaces four-day scheduled skip with completed US equity session eligibility, fixes zero-score schema truthiness, aligns cron to `30 3 * * 2-6`, and exposes session freshness beside calendar age. Model math unchanged. Draft PR only.
 
 **Do not** merge, dispatch, or start GR2-1B.3 from this PR. First natural post-PR-200 scheduled run remains a separate observational checkpoint.
 
-## Priority for Next Session
+### Priorities at that time (superseded)
 1. Independent review of GR2-1B.2 draft PR (session-aware refresh).
 2. Observe first natural post-PR-200 scheduled run read-only when it occurs.
 3. Keep deferred findings (backfill, Marketstack env cleanup, provider routing) out of scope until authorized.

@@ -1,7 +1,27 @@
 ﻿# STATUS
 
-## Current State (GhostRegime — 2026-12-02 GR2-1B.2 session-aware refresh)
-**ACTIVE CHECKPOINT (GhostRegime operational)**
+## GhostRegime · December 13, 2026 checkpoint
+
+This section supersedes older GhostRegime operational instructions below. [Handoff](HANDOFF.md) covers next actions. Check GitHub and production again before acting.
+
+- [#200](https://github.com/firemansghost/ghost-allocator/pull/200) hardened guard and public readback. [#201](https://github.com/firemansghost/ghost-allocator/pull/201) deployed session-aware publication. [#202](https://github.com/firemansghost/ghost-allocator/pull/202) merged December 8 and added the morning slot. Main at review was `4eb435d`. Vercel recorded an ignored-build SKIP. The production alias remained READY on `f27d585`. A workflow change can be active while the serving build stays unchanged.
+- At 16:15 UTC on December 13, [health](https://ghost-allocator.vercel.app/api/ghostregime/health) reported OK, session_current, valid computation. [Today](https://ghost-allocator.vercel.app/api/ghostregime/today) showed December 11, computed December 12 at 12:41:12 UTC, v1.0.4, Deflation, Risk Off, −4/−4, stocks/gold/BTC/reserve 15/0/0/85 percent. This is a dated observation.
+- [History](https://ghost-allocator.vercel.app/api/ghostregime/history) had 2,093 distinct dates, 2,066 replay and 27 computed. December 2–4 remain absent. Legacy labels agree with stored posture, but 1,303 replay records disagree with at least one inferred axis under current conventions. Original score semantics are unresolved. Preserve history and distinguish replay, observed and reconstructed evidence.
+- [No-fetch verification](https://github.com/firemansghost/ghost-allocator/actions/runs/47029687204) and [normal operator recovery](https://github.com/firemansghost/ghost-allocator/actions/runs/48107089127) both succeeded. Seven early attempts failed closed for missing BTC target observations. The precise upstream response is unknown. No paid use was reported in reviewed runs. Do not infer current authorization from non-use.
+
+| Target | Early failure | Morning verified persist |
+|---|---|---|
+| Dec 8 | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48222934760) | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48304231232) |
+| Dec 9 | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48466365089) | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48548576901) |
+| Dec 10 | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48707739861) | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48784782300) |
+| Dec 11 | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48926455775) | [run](https://github.com/firemansghost/ghost-allocator/actions/runs/48975408000) |
+
+The existing read-only monitor was active Tuesday–Saturday at 08:00 America/Chicago. Four recorded runs completed December 9–12. The December 13 review opened separate drafts for [diagnostics](https://github.com/firemansghost/ghost-allocator/pull/203) and [data and history research](https://github.com/firemansghost/ghost-allocator/pull/204). Verify each head and merge state independently. No model release or provider change is implied.
+
+---
+
+## Archived state (GhostRegime — 2026-12-02 GR2-1B.2 session-aware refresh)
+**Superseded December 2 checkpoint**
 
 GR2-1A recovery and GR2-1B.1 workflow verification hardening are **accepted**. Live tip remains **2026-12-01** / `ghostregime-v1.0.4` / DEFLATION / RISK OFF / 15 / 0 / 2.5 / 82.5 cash. First natural post-PR-200 scheduled execution is still pending observation.
 
