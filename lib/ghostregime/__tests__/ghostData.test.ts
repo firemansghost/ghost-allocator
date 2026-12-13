@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  reconcileFundInterval, sessionMarks, validateWindow,
+  type Series, type Observation, type FundEvent,
+} from '../../../scripts/ghostregime/research/ghost-data';
+
+const first = '2026-10-30';
+const last = '2026-12-11';
+const clock = '12:30';
+const btc: Series = {
+  instrument: 'BTC-USD', venue: 'synthetic', provider: 'fixture', vintage: 'v1', lane: 'btc-hourly-spot',
+};
+const raw: Series = { ...btc, instrument: 'TEST', venue: 'XNYS', lane: 'signal-raw' };
+const total: Series = { ...raw, lane: 'fund-total-return' };
+
+function bar(series: Series, endUtc: string, value: number): Observation {
+  const publishedUtc = new Date(Date.parse(endUtc) + 60_000).toISOString();
+  return { series, endUtc, value, publishedUtc, firstSeenUtc: publishedUtc, final: true };
+}
+
+const hours = Array.from({ length: 1032 }, (_, i) =>
+  bar(btc, new Date(Date.UTC(2026, 9, 30, i + 1)).toISOString(), i + 1));
+const run = (rows: Observation[]) => validateWindow(btc, rows, first, last, clock);
+const fri = bar(raw, '2026-10-30T20:00:00.000Z', 100);
+const mon = bar(raw, '2026-11-02T21:00:00.000Z', 99);
+function pair(a = fri, b = mon, series = raw) {
+  return validateWindow(series, [a, b], first, '2026-11-02', clock);
+}
+
+describe('GhostData session alignment', () => {
+  it('maps 1,032 hours to 30 ordered closes across DST and Thanksgiving without mutating the input', () => {
+    const rows = [...hours].reverse();
+    const marks = run(rows);
+    assert.equal(rows[0].value, 1032);
+    assert.equal(marks.length, 30);
+    assert.equal(marks[0].value, 20);
+    assert.equal(marks[1].value, 93);
+    assert.equal(marks[29].value, 1029);
+    assert.equal(marks.filter(m => m.closeUtc.endsWith('T21:00:00.000Z')).length, 28);
+    assert.ok(!marks.some(m => m.session === '2026-11-26'));
+    const early = marks.find(m => m.session === '2026-11-27')!;
+    assert.equal(early.closeUtc, '2026-11-27T18:00:00.000Z');
+    assert.equal(early.value, 28 * 24 + 18);
+    assert.equal(early.cutoffUtc, '2026-11-28T12:30:00.000Z');
+    assert.deepEqual(early.series, btc);
+  });
+
+  it('uses the hour ending at the close, never the later UTC price', () => {
+    const rows = [...hours];
+    rows[20] = { ...rows[20], value: 999999 };
+    assert.equal(run(rows)[0].value, 20);
+    rows[19] = { ...rows[19], firstSeenUtc: '2026-10-31T12:30:00.001Z' };
+    assert.throws(() => run(rows), /LATE_OBSERVATION/);
+  });
+
+  it('rejects gaps on weekends and missing closes despite later timestamps', () => {
+    for (const index of [19, 39, 1028]) {
+      assert.throws(() => run(hours.filter((_, i) => i !== index)), /INCOMPLETE_WINDOW/);
+    }
+    assert.throws(() => pair(fri, fri), /DUPLICATE_BAR/);
+    assert.throws(() => run([hours[0], ...hours.slice(0, -1)]), /DUPLICATE_BAR/);
+  });
+
+  it('rejects unsupported dates, invalid clocks, backwards ranges and holidays alone', () => {
+    for (const day of ['2026-02-30', '2028-01-03']) {
+      assert.throws(() => sessionMarks(day, day, clock), /UNSUPPORTED_DATE/);
+    }
+    assert.throws(() => sessionMarks(last, first, clock), /INVALID_WINDOW/);
+    assert.throws(() => sessionMarks(first, last, '24:00'), /INVALID_WINDOW/);
+    assert.throws(() => sessionMarks('2026-11-26', '2026-11-26', clock), /NO_SESSIONS/);
+    assert.throws(() => pair(fri, bar(raw, '2026-11-02T20:00:00.000Z', 100)), /UNEXPECTED_BAR/);
+    assert.throws(() => run([...hours, bar(btc, '2026-12-12T01:00:00.000Z', 1)]), /UNEXPECTED_BAR/);
+    assert.throws(() => run([bar(btc, '2026-10-30T00:30:00.000Z', 1), ...hours]), /UNEXPECTED_BAR/);
+  });
+
+  it('retains a close observed at the deadline and rejects delayed evidence or revisions', () => {
+    const cutoff = '2026-10-31T12:30:00.000Z';
+    assert.equal(pair({ ...fri, firstSeenUtc: cutoff })[0].firstSeenUtc, cutoff);
+    assert.throws(() => pair({ ...fri, firstSeenUtc: '2026-10-31T12:30:00.001Z' }), /LATE_OBSERVATION/);
+    assert.throws(() => pair({ ...fri, publishedUtc: '2026-10-30T19:00:00.000Z' }), /INVALID_CHRONOLOGY/);
+    assert.throws(() => pair({ ...fri, firstSeenUtc: fri.endUtc }), /INVALID_CHRONOLOGY/);
+    assert.throws(() => pair({ ...fri, final: false }), /PROVISIONAL_BAR/);
+    for (const invalid of ['2026-02-30T20:00:00.000Z', '2026-10-30', '']) {
+      assert.throws(() => pair({ ...fri, publishedUtc: invalid }), /INVALID_UTC/);
+    }
+  });
+
+  it('fails closed on malformed values, mixed vintages, identities and price conventions', () => {
+    for (const value of [null, 0, -1, Infinity, NaN, '100']) {
+      assert.throws(() => pair({ ...fri, value: value as number }), /INVALID_VALUE/);
+    }
+    for (const series of [total, { ...raw, provider: 'other' }, { ...raw, venue: 'other' },
+      { ...raw, vintage: 'v2' }, { ...raw, instrument: 'proxy' }]) {
+      assert.throws(() => pair({ ...fri, series }), /SERIES_MISMATCH/);
+    }
+    assert.throws(() => pair({ ...fri, series: { ...raw, provider: ' ' } }), /MISSING_PROVENANCE/);
+    assert.throws(() => pair(fri, mon, { ...btc, lane: 'signal-raw' }), /INVALID_LANE/);
+  });
+});
+
+describe('GhostData fund distributions', () => {
+  const event: FundEvent = {
+    instrument: 'TEST', exDate: '2026-11-02', source: 'fixture', vintage: 'v1',
+    firstSeenUtc: fri.firstSeenUtc, sharesPerOldShare: 1,
+    ordinaryIncome: 0.5, shortGain: 0.2, longGain: 0.2, returnOfCapital: 0.1,
+  };
+  const adjusted = pair(bar(total, fri.endUtc, 50), bar(total, mon.endUtc, 50), total);
+  it('accounts for income, both capital gains and return of capital once at ex-date', () => {
+    assert.deepEqual(reconcileFundInterval(pair(), adjusted, event, 1e-9), { implied: 0, reported: 0, event });
+    assert.throws(() => reconcileFundInterval(pair(), adjusted, { ...event, shortGain: 0 }, 1e-9), /RETURN_MISMATCH/);
+    assert.throws(() => reconcileFundInterval(adjusted, adjusted, event, 0), /MISALIGNED_PAIR/);
+  });
+  it('rejects a later revision even if the stored mark had previously passed', () => {
+    const revised = { ...adjusted[1], firstSeenUtc: '2026-11-03T12:30:00.001Z' };
+    assert.throws(() => reconcileFundInterval(pair(), [adjusted[0], revised], event, 0), /LATE_OBSERVATION/);
+    const wrongClock = { ...adjusted[1], cutoffUtc: '2026-11-03T13:30:00.000Z' };
+    assert.throws(() => reconcileFundInterval(pair(), [adjusted[0], wrongClock], event, 0), /MISALIGNED_PAIR/);
+  });
+  it('checks a nonzero return without adding cash on no-event days', () => {
+    const plain = { ...event, ordinaryIncome: 0, shortGain: 0, longGain: 0, returnOfCapital: 0 };
+    const moved = pair(bar(total, fri.endUtc, 50), bar(total, mon.endUtc, 49.5), total);
+    assert.ok(Math.abs(reconcileFundInterval(pair(), moved, plain, 1e-9).reported + 0.01) < 1e-9);
+  });
+  it('handles a split with cash per old share', () => {
+    const split = pair(fri, { ...mon, value: 49.5 });
+    assert.equal(reconcileFundInterval(split, adjusted, { ...event, sharesPerOldShare: 2 }, 0).implied, 0);
+  });
+  it('rejects unrelated, unknown, late or invalid events and misaligned dates', () => {
+    for (const change of [{ exDate: first }, { instrument: 'wrong' }, { vintage: '' }]) {
+      assert.throws(() => reconcileFundInterval(pair(), adjusted, { ...event, ...change }, 0), /EVENT_MISMATCH/);
+    }
+    assert.throws(() => reconcileFundInterval(pair(), adjusted, { ...event, firstSeenUtc: '2026-11-04T00:00:00.000Z' }, 0), /LATE_EVENT/);
+    assert.throws(() => reconcileFundInterval(pair(), adjusted, { ...event, sharesPerOldShare: 0 }, 0), /INVALID_EVENT/);
+    assert.throws(() => reconcileFundInterval(pair(), adjusted, { ...event, longGain: NaN }, 0), /INVALID_EVENT/);
+    assert.throws(() => reconcileFundInterval(pair(), adjusted, event, Infinity), /INVALID_EVENT/);
+    assert.throws(() => reconcileFundInterval(pair(), [...adjusted].reverse(), event, 0), /MISALIGNED_PAIR/);
+    const [a, b] = pair();
+    assert.throws(() => reconcileFundInterval([a, { ...b, session: '2026-11-03' }], adjusted, event, 0), /NON_ADJACENT/);
+  });
+});
