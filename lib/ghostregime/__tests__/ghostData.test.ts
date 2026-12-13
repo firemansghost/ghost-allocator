@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  reconcileFundInterval, sessionMarks, validateWindow,
+  reconcileFundInterval, sessionMarks, validateWindow, selectRawAsOf, rawRatioAsOf,
   type Series, type Observation, type FundEvent,
 } from '../../../scripts/ghostregime/research/ghost-data';
 
@@ -137,5 +137,76 @@ describe('GhostData fund distributions', () => {
     assert.throws(() => reconcileFundInterval(pair(), [...adjusted].reverse(), event, 0), /MISALIGNED_PAIR/);
     const [a, b] = pair();
     assert.throws(() => reconcileFundInterval([a, { ...b, session: '2026-11-03' }], adjusted, event, 0), /NON_ADJACENT/);
+  });
+});
+
+describe('GhostData decision-time archives', () => {
+  const monday = '2026-11-02';
+  const tuesday = '2026-11-03';
+  const tue = bar(raw, '2026-11-03T21:00:00.000Z', 120);
+  const other = { ...raw, instrument: 'OTHER' };
+  const top = { expected: raw, rows: [tue, fri, mon] };
+  const bottom = { expected: other, rows: [fri, mon, tue].map(r => bar(other, r.endUtc, 50)) };
+  const revision = { ...fri, series: { ...raw, vintage: 'v2' }, value: 80,
+    publishedUtc: '2026-11-03T12:29:00.000Z', firstSeenUtc: '2026-11-03T12:30:00.001Z' };
+  const decide = (rows: Observation[]) => selectRawAsOf({ expected: raw, rows }, first, monday, clock);
+  const ratio = (rows: Observation[]) => rawRatioAsOf(top, { ...bottom, rows }, first, tuesday, clock);
+
+  it('freezes the earlier receipt and admits a correction only on the later decision', () => {
+    const earlier = decide([revision, mon, fri]);
+    assert.equal(earlier.excludedLate, 1);
+    assert.deepEqual(earlier.selected, decide([fri, mon]).selected);
+    const later = rawRatioAsOf({ ...top, rows: [...top.rows, revision] }, bottom, first, tuesday, clock);
+    assert.equal(later.points[0].numerator.series.vintage, 'v2');
+    assert.equal(later.ratioReturn, 2.4 / 1.6 - 1);
+    assert.equal(earlier.selected[0].value, 100);
+  });
+
+  it('includes the exact deadline and orders by release even with delayed delivery', () => {
+    const exact = { ...revision, firstSeenUtc: '2026-11-03T12:30:00.000Z' };
+    const older = { ...fri, firstSeenUtc: exact.firstSeenUtc };
+    assert.equal(decide([exact, older, mon]).selected[0].value, 80);
+    assert.throws(() => decide([revision, mon]), /LATE_OBSERVATION/);
+    assert.throws(() => decide([fri, mon, { ...exact, firstSeenUtc: '' }]), /INVALID_UTC/);
+  });
+
+  it('does not rescue a bad known update with a stale price', () => {
+    const known = { ...revision, firstSeenUtc: revision.publishedUtc };
+    assert.throws(() => decide([fri, mon, { ...known, final: false }]), /PROVISIONAL_BAR/);
+    assert.throws(() => decide([fri, mon, { ...known, value: NaN }]), /INVALID_VALUE/);
+    assert.throws(() => decide([fri, mon, known, known]), /DUPLICATE_BAR/);
+    assert.throws(() => decide([fri, mon, known, { ...known, series: { ...raw, vintage: 'v3' } }]),
+      /AMBIGUOUS_RELEASE/);
+  });
+
+  it('requires the actual target, matching provider, and a raw lane', () => {
+    assert.throws(() => selectRawAsOf({ expected: raw, rows: [fri] }, first, '2026-10-31', clock),
+      /INVALID_TARGET/);
+    assert.throws(() => decide([fri, { ...mon, series: { ...raw, provider: 'fallback' } }]), /SERIES_MISMATCH/);
+    assert.throws(() => selectRawAsOf({ expected: total, rows: [] }, first, monday, clock), /RAW_REQUIRED/);
+    assert.throws(() => decide(top.rows), /UNEXPECTED_BAR/);
+  });
+
+  it('aligns unsorted observations across DST with both source receipts', () => {
+    const result = ratio([...bottom.rows].reverse());
+    assert.deepEqual(result.points.map(p => p.session), [first, monday, tuesday]);
+    assert.deepEqual(result.points.map(p => p.ratio), [2, 1.98, 2.4]);
+    assert.equal(result.points[1].denominator.endUtc, mon.endUtc);
+    assert.equal(result.ratioReturn, 2.4 / 2 - 1);
+  });
+
+  it('rejects interior gaps, shifted timestamps, duplicate dates and late legs', () => {
+    const [a, b, c] = bottom.rows;
+    assert.throws(() => ratio([a, c]), /INCOMPLETE_WINDOW/);
+    assert.throws(() => ratio([a, { ...b, endUtc: '2026-11-02T20:00:00.000Z' }, c]), /UNEXPECTED_BAR/);
+    assert.throws(() => ratio([a, a, c]), /DUPLICATE_BAR/);
+    assert.throws(() => ratio([a, b, { ...c, firstSeenUtc: '2026-11-04T12:30:00.001Z' }]), /LATE_OBSERVATION/);
+  });
+
+  it('rejects identical legs, singletons and overflow', () => {
+    assert.throws(() => rawRatioAsOf(top, top, first, tuesday, clock), /IDENTICAL_LEGS/);
+    assert.throws(() => rawRatioAsOf({ ...top, rows: [fri] }, { ...bottom, rows: [bottom.rows[0]] },
+      first, first, clock), /INSUFFICIENT_SESSIONS/);
+    assert.throws(() => ratio(bottom.rows.map(r => ({ ...r, value: Number.MIN_VALUE }))), /INVALID_RATIO/);
   });
 });

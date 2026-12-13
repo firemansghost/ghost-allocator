@@ -73,7 +73,12 @@ function availability(end: number, publishedUtc: string, firstSeenUtc: string): 
 }
 
 function validateSeries(series: Series): void {
-  for (const field of ['instrument', 'provider', 'venue', 'vintage'] as const) {
+  validateDefinition(series);
+  if (typeof series.vintage !== 'string' || !series.vintage.trim()) throw new Error('MISSING_PROVENANCE');
+}
+
+function validateDefinition(series: Omit<Series, 'vintage'>): void {
+  for (const field of ['instrument', 'provider', 'venue'] as const) {
     if (typeof series?.[field] !== 'string' || !series[field].trim()) throw new Error('MISSING_PROVENANCE');
   }
   if (!['signal-raw', 'fund-total-return', 'btc-hourly-spot'].includes(series.lane) ||
@@ -182,4 +187,70 @@ export function reconcileFundInterval(
     throw new Error('RETURN_MISMATCH');
   }
   return { implied, reported, event: { ...event } };
+}
+
+type RawArchive = Readonly<{
+  expected: Omit<Series, 'vintage'>;
+  rows: readonly Observation[];
+}>;
+
+/** One decision, using the last session's deadline for the entire lookback.
+ * Publication orders versions. First observation determines eligibility.
+ * Each vintage denotes a distinct release for a given close.
+ */
+export function selectRawAsOf(archive: RawArchive, first: string, target: string, clock: string) {
+  const marks = sessionMarks(first, target, clock);
+  const decision = marks[marks.length - 1];
+  if (decision.session !== target) throw new Error('INVALID_TARGET');
+  const { expected, rows } = archive;
+  validateDefinition(expected);
+  if (expected.lane !== 'signal-raw') throw new Error('RAW_REQUIRED');
+  const buckets = new Map(marks.map(m => [m.closeUtc, new Map<string, Observation>()]));
+  const cutoff = instant(decision.cutoffUtc);
+  let excludedLate = 0;
+  for (const row of rows) {
+    validateSeries(row?.series);
+    for (const key of ['instrument', 'provider', 'venue', 'lane'] as const) {
+      if (row.series[key] !== expected[key]) throw new Error('SERIES_MISMATCH');
+    }
+    const seen = availability(instant(row.endUtc), row.publishedUtc, row.firstSeenUtc);
+    const versions = buckets.get(row.endUtc);
+    if (!versions) throw new Error('UNEXPECTED_BAR');
+    if (versions.has(row.series.vintage)) throw new Error('DUPLICATE_BAR');
+    versions.set(row.series.vintage, row);
+    if (seen > cutoff) excludedLate++;
+  }
+  const selected = marks.map(({ session, closeUtc }) => {
+    const versions = buckets.get(closeUtc)!;
+    if (!versions.size) throw new Error('INCOMPLETE_WINDOW');
+    const eligible = [...versions.values()].filter(row => row.firstSeenUtc <= decision.cutoffUtc)
+      .sort((a, b) => instant(b.publishedUtc) - instant(a.publishedUtc));
+    const latest = eligible[0];
+    if (!latest) throw new Error('LATE_OBSERVATION');
+    if (eligible[1]?.publishedUtc === latest.publishedUtc) throw new Error('AMBIGUOUS_RELEASE');
+    if (latest.final !== true) throw new Error('PROVISIONAL_BAR');
+    if (!Number.isFinite(latest.value) || latest.value <= 0) throw new Error('INVALID_VALUE');
+    return { ...latest, session, series: { ...latest.series } };
+  });
+  return { target, cutoffUtc: decision.cutoffUtc, selected, excludedLate };
+}
+
+/** Both archives must independently cover the entire same calendar grid. */
+export function rawRatioAsOf(
+  numerator: RawArchive, denominator: RawArchive, first: string, target: string, clock: string
+) {
+  const top = selectRawAsOf(numerator, first, target, clock);
+  const bottom = selectRawAsOf(denominator, first, target, clock);
+  if (numerator.expected.instrument === denominator.expected.instrument) throw new Error('IDENTICAL_LEGS');
+  if (top.selected.length < 2) throw new Error('INSUFFICIENT_SESSIONS');
+  const points = top.selected.map((a, i) => {
+    const b = bottom.selected[i];
+    const ratio = a.value / b.value;
+    if (!Number.isFinite(ratio) || ratio <= 0) throw new Error('INVALID_RATIO');
+    return { session: a.session, numerator: a, denominator: b, ratio };
+  });
+  const factor = points[points.length - 1].ratio / points[0].ratio;
+  if (!Number.isFinite(factor) || factor <= 0) throw new Error('INVALID_RATIO_RETURN');
+  return { target, cutoffUtc: top.cutoffUtc, points, ratioReturn: factor - 1,
+    excludedLate: { numerator: top.excludedLate, denominator: bottom.excludedLate } };
 }
