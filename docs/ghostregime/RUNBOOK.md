@@ -33,7 +33,7 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
   1. Guard: **fail** the run if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset (`required_configuration_missing` — not a healthy skip)
   2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves persisted snapshot without market fetch when it already matches the eligible session; recomputes when the tip predates that session (including unchanged allocations); preserves last-known-good on incomplete/lagging provider data
   3. **Bounded public publication verification** — poll `/api/ghostregime/today` and `/api/ghostregime/health` under a hard overall deadline of **120 seconds** (requests + body reads + sleeps included; abortable fetches). Require both endpoints to match the expected **persisted-row** identity (`date`, `row_engine_version`, `row_build_commit`, `row_computed_at_utc`). Serving-runtime `build_commit`/`engine_version` are not substitutes for row provenance. Does **not** retry the authenticated refresh.
-  4. (Optional) Send Slack notification on failure, including verification and configuration failures (allowlisted diagnostics; best-effort redaction of known secret patterns — not a guarantee for arbitrary secrets)
+  4. (Optional) Send Slack notification on failure, including verification and configuration failures (selected fields only)
 
 **Scheduled refresh outcomes (M4):** Only supported attempt/outcome combinations may verify successfully: scheduled `scheduled_served_persisted_no_fetch` / `scheduled_recomputed_and_persisted` / `computed_and_persisted`, and manual force `computed_and_persisted`. Unsupported, missing, stale, error, or unpersisted outcomes fail closed.
 
@@ -367,6 +367,13 @@ curl -H "x-ghostregime-cron: YOUR_SECRET" \
 ## Monitoring
 
 ### GitHub Actions Logs
+
+The refresh step prints known categories, bounded counts, canonical dates and allowlisted symbols. Slack uses a short failure summary or verification classification and timing. Unknown fields stay unknown. Provider text, URLs, body previews, raw metadata, rejection messages and arbitrary errors must stay out of public reports. The verifier still reads the original runner-local response. Never upload it as an artifact.
+
+For a missing target, compare the eligible date, missing symbols, observation counts, latest parsed date and probe status. A later BTC date or a successful parser status cannot establish that the requested close exists. Pre-parser timestamps and rejected-close counts are unavailable here. Do not infer the upstream cause, repeat a refresh or enable a paid provider for diagnostics.
+
+To check a workflow edit offline, extract the two inline Python blocks from the YAML, substitute a temporary directory for runner paths, and mock the Slack transport. Exercise stale BTC, API error, malformed JSON, rejected persistence, no-fetch, persisted scheduled and forced responses. Put a unique sentinel in nested previews, messages, routes, unknown symbols and error text. Require absence from stdout, stderr, summary and notification payloads, failure for rejected responses and unchanged verifier input. Compare the trigger, authenticated request, guard and verification commands with the base commit.
+
 - Location: `https://github.com/firemansghost/ghost-allocator/actions`
 - Check workflow summary for:
   - Force refresh success/failure
