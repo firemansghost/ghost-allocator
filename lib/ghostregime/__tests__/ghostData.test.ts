@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  reconcileFundInterval, sessionMarks, validateWindow, selectRawAsOf, rawRatioAsOf,
+  reconcileFundInterval, sessionMarks, validateWindow, selectRawAsOf, rawRatioAsOf, syntheticDecision,
   type Series, type Observation, type FundEvent,
 } from '../../../scripts/ghostregime/research/ghost-data';
 
@@ -208,5 +208,64 @@ describe('GhostData decision-time archives', () => {
     assert.throws(() => rawRatioAsOf({ ...top, rows: [fri] }, { ...bottom, rows: [bottom.rows[0]] },
       first, first, clock), /INSUFFICIENT_SESSIONS/);
     assert.throws(() => ratio(bottom.rows.map(r => ({ ...r, value: Number.MIN_VALUE }))), /INVALID_RATIO/);
+  });
+});
+
+describe('Synthetic decision receipt', () => {
+  const other = { ...raw, instrument: 'SECOND' };
+  const start = '2026-11-24T21:00:00.000Z';
+  const end = '2026-11-25T21:00:00.000Z';
+  const correction = { ...bar({ ...raw, vintage: 'v2' }, start, 80),
+    publishedUtc: '2026-11-26T12:29:00.000Z', firstSeenUtc: '2026-11-26T12:30:00.000Z' };
+  const input = {
+    numerator: { expected: raw, rows: [bar(raw, start, 100), bar(raw, end, 120), correction] },
+    denominator: { expected: other, rows: [bar(other, start, 40), bar(other, end, 40)] },
+    first: '2026-11-24', target: '2026-11-25', nextDayClock: clock,
+    decidedUtc: '2026-11-26T12:31:00.000Z', publishedUtc: '2026-11-26T12:32:00.000Z',
+    receivedUtc: '2026-11-27T17:44:59.999Z', orderLeadMinutes: 15,
+  };
+
+  it('records both vintages, decision times and the Thanksgiving week early close', () => {
+    const record = syntheticDecision(input);
+    assert.equal(record.cutoffUtc, correction.firstSeenUtc);
+    assert.equal(record.decidedUtc, input.decidedUtc);
+    assert.equal(record.publishedUtc, input.publishedUtc);
+    assert.equal(record.receivedUtc, input.receivedUtc);
+    assert.deepEqual(record.points.map(p => [p.numerator.vintage, p.denominator.vintage, p.ratio]),
+      [['v2', 'v1', 2], ['v1', 'v1', 3]]);
+    assert.equal(record.ratioReturn, 0.5);
+    assert.equal(record.execution.orderDeadlineUtc, '2026-11-27T17:45:00.000Z');
+    assert.equal(record.execution.earliestCloseUtc, '2026-11-27T18:00:00.000Z');
+    assert.deepEqual(record.execution.missedSessions, []);
+    assert.deepEqual(JSON.parse(JSON.stringify(record)), record);
+  });
+
+  it('defers at or after the deadline without changing evidence', () => {
+    for (const receivedUtc of ['2026-11-27T17:45:00.000Z', '2026-11-27T17:45:00.001Z']) {
+      const record = syntheticDecision({ ...input, receivedUtc });
+      assert.deepEqual(record.points, syntheticDecision(input).points);
+      assert.deepEqual(record.execution.missedSessions, ['2026-11-27']);
+      assert.equal(record.execution.earliestCloseUtc, '2026-11-30T21:00:00.000Z');
+    }
+  });
+
+  it('keeps later revisions out of the entire receipt even before publication', () => {
+    const future = { ...correction, series: { ...raw, vintage: 'v3' }, value: 999,
+      publishedUtc: '2026-11-26T12:30:00.001Z', firstSeenUtc: '2026-11-26T12:30:00.002Z' };
+    const numerator = { expected: raw, rows: [...input.numerator.rows, future] };
+    assert.deepEqual(syntheticDecision({ ...input, numerator }), syntheticDecision(input));
+  });
+
+  it('blocks missing evidence, invalid clocks and unsupported execution', () => {
+    assert.throws(() => syntheticDecision({ ...input, decidedUtc: correction.publishedUtc }), /BEFORE_INFORMATION/);
+    assert.throws(() => syntheticDecision({ ...input, publishedUtc: correction.firstSeenUtc }), /INVALID_CHRONOLOGY/);
+    assert.throws(() => syntheticDecision({ ...input, receivedUtc: input.decidedUtc }), /INVALID_CHRONOLOGY/);
+    assert.throws(() => syntheticDecision({ ...input, receivedUtc: '' }), /INVALID_UTC/);
+    for (const orderLeadMinutes of [0, 1.5, 210, NaN]) {
+      assert.throws(() => syntheticDecision({ ...input, orderLeadMinutes }), /INVALID_ORDER_LEAD/);
+    }
+    assert.throws(() => syntheticDecision({ ...input, denominator: { expected: other, rows: [] } }), /INCOMPLETE/);
+    assert.throws(() => syntheticDecision({ ...input, receivedUtc: '2028-01-01T00:00:00.000Z' }),
+      /NO_SUPPORTED_EXECUTION/);
   });
 });

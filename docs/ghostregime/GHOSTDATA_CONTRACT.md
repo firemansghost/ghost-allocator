@@ -74,3 +74,13 @@ Use `selectRawAsOf` for one historical decision at a time. Supply an explicit ta
 - `rawRatioAsOf` applies the same calendar grid and deadline to two distinct raw instruments. Require at least two sessions. Retain both receipts for every point. The decimal return is the last numerator-to-denominator ratio divided by the first ratio, minus one. Missing interior sessions fail even when both endpoints exist.
 
 These synthetic checks do not qualify a source, establish archive completeness, model revisions to distributions or implement a trading simulation.
+
+### Synthetic decision record
+
+`syntheticDecision` produces a JSON-compatible `synthetic-raw-ratio-v1` record for one evidence decision. The [fixture](../../lib/ghostregime/__tests__/ghostData.test.ts) supplies synthetic decision, publication and receipt times in that order. The decision cannot precede the information cutoff. Each point records the selected source, vintage, close, finality, value and availability of both legs. Later revisions and retrospective exclusion counts stay outside the record.
+
+Following the [research gates](RESEARCH_GATES.md), the earliest eligible close is a trading session strictly after the target. For this simulation, receipt must precede that session's close minus an explicit whole-minute lead (1–209 minutes, inside the shortest supported session). Equality misses the deadline. Skipped trading sessions remain visible. Holidays and weekends are excluded. Calendar exhaustion blocks the record. The lead and strict boundary are research assumptions with no broker-specific validation.
+
+In the synthetic example, the November 25, 2026 target uses a November 26 cutoff of 12:30 UTC. A correction first observed exactly then qualifies. The decision occurs at 12:31 UTC and publication at 12:32 UTC. With a 15-minute lead, receipt one millisecond before 17:45 UTC on November 27 qualifies for the 18:00 UTC early close. Receipt exactly at 17:45 UTC defers eligibility until November 30 at 21:00 UTC.
+
+The [portfolio execution queue](../../scripts/ghostregime/research/execution.ts) works with session dates and published weights. This timestamp check stops before that queue. It generates no weights, orders, fills, portfolio performance or production writes. The ratio change describes synthetic evidence only.
