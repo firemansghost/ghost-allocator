@@ -678,3 +678,12 @@ Choice: V1 is MVP Foundation; V1.1 is model portfolio validation + GhostRegime v
 Why: Keeps a stable shipping milestone while allowing iterative refinement.
 Alternatives: "V1 never ends" (rejected)
 ---
+
+## 2026-12-13 — GhostRegime operational closeout and research boundaries
+
+- Retain the merged publication verifier, session-aware engine and two-slot pilot from PRs 200–202. Continue a bounded assessment with independent read-only monitoring. An integrity-preserving failure still counts as an availability miss. No schedule change follows automatically.
+- Proceed with selected workflow diagnostics and a separate research data contract and history audit. Preserve original rows. Distinguish legacy replay, observed production and reconstructed research. Keep signal price, investable return and reserve series separate.
+- Preserve v1.0.4, R7 KEEP CURRENT and the existing production allocation rules. Require preregistered simple comparators and matched engine comparisons before a separate instrument study. Future acquisition, performance runs, shadow operation, history writes and releases require separate gates.
+- Prefer direct ChatGPT repository work on dedicated branches, with verified checks and explicit owner approval before merging. Keep runtime, workflow and project documentation changes independently reviewable.
+
+See the [December operational checkpoint](STATUS.md) and [handoff](HANDOFF.md).
