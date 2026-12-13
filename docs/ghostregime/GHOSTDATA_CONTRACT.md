@@ -49,3 +49,17 @@ Reuse [session checks](../../lib/ghostregime/targetSession.ts), [provider diagno
 Use a private cache keyed by provider, instrument, interval, basis, window and vintage. Reuse a matching valid receipt within rights and expiry. Count every actual HTTP attempt against the proposed budget, including redirects and retries. Log only known codes, counts and dates. Never commit raw downloads, private manifests, credentials or provider messages.
 
 See [historical integrity](HISTORICAL_INTEGRITY_AUDIT.md) and [research gates](RESEARCH_GATES.md) before approving acquisition.
+
+## Offline validation foundation · GR2-2C
+
+[Research helper](../../scripts/ghostregime/research/ghost-data.ts) and [synthetic cases](../../lib/ghostregime/__tests__/ghostData.test.ts) cover a narrow, normalized subset of this contract. No runtime imports the helper. No adapter, downloader, study or writer is included. Run the focused tests from the repository root with installed dependencies.
+
+```powershell
+node --import tsx lib/ghostregime/__tests__/ghostData.test.ts
+```
+
+- `sessionMarks` uses the existing US equity calendar. Inputs are inclusive civil dates and an explicit next-day UTC deadline (HH:mm). The deadline is a research assumption. It establishes neither actual publication nor an executable fill. Unsupported calendar dates fail closed.
+- `validateWindow` accepts one complete normalized vintage. Series identity fixes provider, instrument, venue, vintage and lane. Times are UTC with millisecond precision. The caller must provide actual final publication and first observation times for each version. Never backdate a correction. This helper does not reconstruct revisions from a current download. Unknown availability remains ineligible.
+- For the two fund lanes, supply exactly one close per equity session. For BTC-USD, supply one complete UTC hour per native bucket, labelled by its **end**. Include the final bucket ending at midnight after the last date. Input order is immaterial. The native coverage check is retrospective. Only the hour ending exactly at the equity close is returned and tested against that session's information deadline. Never use the presence of later hours as a live selection rule. The raw, total-return and hourly lanes are independent.
+- `reconcileFundInterval` compares two adjacent sessions' raw closes and total-return levels using an explicit ex-date event, cash per original share and new shares per original share. Treat a no-event day as confirmed zero distributions and split ratio one. Require a predeclared absolute tolerance in decimal return units. Vendor rounding, tax, foreign currency and differing reinvestment conventions need separate review. A discrepancy stops the comparison. The function does not overwrite a vendor value.
+- Synthetic prices, timestamps and events exercise arithmetic and rejection paths only. They establish no provider entitlement, historical accuracy, strategy performance or production readiness. Current scope excludes loading manifests, selecting a point-in-time vintage from an archive, native daily BTC signals, ratio joins and comparator execution. Preserve those gates separately.
