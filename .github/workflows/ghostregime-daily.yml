@@ -88,282 +88,130 @@ jobs:
 
           python3 - <<'PY'
           import json
-          import sys
           import os
+          from datetime import date
 
-          SERVE_META_KEYS = [
-              ("refresh_attempt", "refresh_attempt"),
-              ("refresh_outcome", "refresh_outcome"),
-              ("persisted_snapshot_preserved", "persisted_snapshot_preserved"),
-              ("persist_rejected_reason", "persist_rejected_reason"),
-              ("latest_snapshot_date", "latest_snapshot_date"),
-              ("market_snapshot_lag_days", "market_snapshot_lag_days"),
-              ("run_date_utc", "run_date_utc"),
-              ("stale_reason", "stale_reason"),
-              ("refresh_error_summary", "refresh_error_summary"),
-          ]
+          # Only render known categorical values and typed scalars. Never log the envelope.
+          def obj(value):
+              return value if isinstance(value, dict) else {}
 
-          def has_meaningful_value(val):
-              """Skip None, '', and whitespace-only strings; keep False, 0, and other non-string scalars."""
-              if val is None:
-                  return False
-              if isinstance(val, bool):
-                  return True
-              if isinstance(val, (int, float)):
-                  return True
-              if isinstance(val, str):
-                  return len(val.strip()) > 0
-              return True
+          def items(value):
+              return value if isinstance(value, list) else []
 
-          def format_serve_metadata_lines(sm):
-              """Lines for GitHub summary; omit absent keys and blank/whitespace values."""
-              if sm is None:
-                  return ["- _serve_metadata_: _(not present — API omitted or older deploy)_"]
-              lines = []
-              for json_key, label in SERVE_META_KEYS:
-                  if json_key not in sm:
-                      continue
-                  val = sm.get(json_key)
-                  if not has_meaningful_value(val):
-                      continue
-                  lines.append(f"- **{label}**: `{val}`")
-              return lines
+          def choice(value, allowed):
+              return value if isinstance(value, str) and value in allowed.split() else "unknown"
 
-          CORE_ETF_SYMBOLS = ["SPY", "GLD", "HYG", "IEF", "EEM", "TIP", "TLT", "UUP"]
+          def day(value):
+              try:
+                  return date.fromisoformat(value).isoformat() if len(value) == 10 else "unknown"
+              except (TypeError, ValueError):
+                  return "unknown"
 
-          def provider_label_from_resolved_id(resolved_id):
-              rid = resolved_id or ""
-              if rid.startswith("yahoo:"):
-                  return "Yahoo"
-              if rid.startswith("marketstack:"):
-                  return "Marketstack"
-              return "Stooq"
+          def number(value, low=0, high=100000):
+              return value if type(value) is int and low <= value <= high else "unknown"
 
-          def extract_etf_provider_routing(data):
-              """Prefer serve_metadata.etf_provider_routing; fall back to provider_diagnostics."""
-              sm = data.get("serve_metadata") or {}
-              routing = sm.get("etf_provider_routing")
-              if routing:
-                  return routing
-              pd = data.get("provider_diagnostics") or {}
-              resolved = pd.get("resolvedIds") or {}
-              feed = pd.get("feed_routing") or {}
-              stooq_probe = pd.get("stooq_probe") or {}
-              if not resolved and not feed and not stooq_probe:
-                  return None
-              symbols = []
-              for sym in CORE_ETF_SYMBOLS:
-                  rid = resolved.get(sym, "")
-                  symbols.append({
-                      "symbol": sym,
-                      "provider": provider_label_from_resolved_id(rid),
-                      "resolved_id": rid or None,
-                      "routing": feed.get(sym),
-                  })
-              return {
-                  "symbols": symbols,
-                  "marketstack_used": any(s["provider"] == "Marketstack" for s in symbols),
-                  "yahoo_etf_fallback_used": any(s["provider"] == "Yahoo" for s in symbols),
-                  "stooq_browser_challenge_detected": any(
-                      (p or {}).get("outcome") == "stooq_browser_challenge"
-                      for p in stooq_probe.values()
-                  ),
-              }
+          def flag(value):
+              return {True: "yes", False: "no"}.get(value) if type(value) is bool else "unknown"
 
-          def append_provider_routing_summary(summary_lines, data):
-              sm = data.get("serve_metadata") or {}
-              outcome = sm.get("refresh_outcome")
-              if outcome == "scheduled_served_persisted_no_fetch":
-                  summary_lines.append("")
-                  summary_lines.append("## Provider routing")
-                  summary_lines.append("")
-                  summary_lines.append("_No market fetch this run (fresh persisted snapshot). Provider routing was not refreshed._")
-                  return
+          try:
+              with open('/tmp/refresh_response.json') as f:
+                  data = json.load(f)
+          except (ValueError, RecursionError):
+              raise SystemExit("::error::Invalid refresh JSON")
+          if not isinstance(data, dict):
+              raise SystemExit("::error::Invalid refresh envelope")
 
-              routing = extract_etf_provider_routing(data)
-              if not routing:
-                  summary_lines.append("")
-                  summary_lines.append("## Provider routing")
-                  summary_lines.append("")
-                  summary_lines.append("_Provider routing not available in API response (older deploy or no market fetch diagnostics)._")
-                  return
-
-              summary_lines.append("")
-              summary_lines.append("## Provider routing")
-              summary_lines.append("")
-              summary_lines.append("| Symbol | Provider | Routing |")
-              summary_lines.append("| ------ | -------- | ------- |")
-              for row in routing.get("symbols", []):
-                  sym = row.get("symbol", "")
-                  provider = row.get("provider", "")
-                  route = (row.get("routing") or "—").replace("|", "\\|")
-                  summary_lines.append(f"| {sym} | {provider} | {route} |")
-              summary_lines.append("")
-              summary_lines.append(f"- **Marketstack used**: `{'yes' if routing.get('marketstack_used') else 'no'}`")
-              summary_lines.append(f"- **Yahoo ETF fallback used**: `{'yes' if routing.get('yahoo_etf_fallback_used') else 'no'}`")
-              summary_lines.append(f"- **Stooq browser challenge detected**: `{'yes' if routing.get('stooq_browser_challenge_detected') else 'no'}`")
-
-              if routing.get("marketstack_used"):
-                  ms_syms = [r["symbol"] for r in routing.get("symbols", []) if r.get("provider") == "Marketstack"]
-                  summary_lines.append("")
-                  summary_lines.append(f"⚠️ **Marketstack fallback was used for**: {', '.join(ms_syms)}")
-              elif routing.get("yahoo_etf_fallback_used") and routing.get("stooq_browser_challenge_detected"):
-                  summary_lines.append("")
-                  summary_lines.append("✅ **Yahoo ETF fallback handled Stooq failure; Marketstack was not used.**")
-              elif routing.get("yahoo_etf_fallback_used"):
-                  summary_lines.append("")
-                  summary_lines.append("✅ **Yahoo ETF fallback was used; Marketstack was not used.**")
-
-          def print_failure_diagnostics(data, label):
-              """Stdout + step summary: full JSON and structured stale/history fields."""
-              print(f"--- {label}: full response JSON ---")
-              print(json.dumps(data, indent=2, default=str))
-              stale_detail = data.get("stale_detail")
-              if stale_detail:
-                  print("--- stale_detail ---")
-                  print(stale_detail)
-              hr = data.get("history_requirements")
-              if hr:
-                  print("--- history_requirements ---")
-                  print(json.dumps(hr, indent=2))
-              m = data.get("market_asof_date")
-              fw = data.get("fetch_window")
-              if m is not None or fw:
-                  print("--- timing ---")
-                  print(f"market_asof_date: {m}")
-                  print(f"fetch_window: {fw}")
-              pd = data.get("provider_diagnostics")
-              if pd:
-                  print("--- provider_diagnostics ---")
-                  print(json.dumps(pd, indent=2, default=str))
-              sm = data.get("serve_metadata")
-              if sm:
-                  print("--- serve_metadata ---")
-                  print(json.dumps(sm, indent=2, default=str))
-              miss = data.get("missing_core_symbols")
-              if miss:
-                  print("--- missing_core_symbols ---")
-                  print(", ".join(miss))
-              css = data.get("core_symbol_status")
-              if css:
-                  print("--- core_symbol_status (failed rows) ---")
-                  for sym, st in sorted(css.items()):
-                      if isinstance(st, dict) and not st.get("ok", True):
-                          print(f"  {sym}: {json.dumps(st, default=str)}")
-              summary_lines_extra = []
-              if stale_detail:
-                  summary_lines_extra.append(f"**Detail**: {stale_detail}")
-              if hr:
-                  summary_lines_extra.append(f"**History requirements**: `{json.dumps(hr)}`")
-              if fw:
-                  summary_lines_extra.append(f"**Fetch window**: `{json.dumps(fw)}`")
-              return summary_lines_extra
-          
-          with open('/tmp/refresh_response.json', 'r') as f:
-              data = json.load(f)
-
-          summary_lines = []
-          summary_lines.append("## GhostRegime Daily Refresh")
-          summary_lines.append("")
-          
-          if "error" in data:
-              error_msg = f"❌ API error: {data['error']} - {data.get('message','')}"
-              print(error_msg)
-              summary_lines.append(f"### ❌ Failed: {data['error']}")
-              summary_lines.append(f"**Message**: {data.get('message','')}")
-              summary_lines.extend(print_failure_diagnostics(data, "error response"))
-              
-              # Include diagnostics if present
-              if "missing_core_symbols" in data:
-                  summary_lines.append(f"**Missing symbols**: {', '.join(data['missing_core_symbols'])}")
-              if "core_symbol_status" in data:
-                  failed_symbols = [s for s, status in data['core_symbol_status'].items() if not status.get('ok', False)]
-                  if failed_symbols:
-                      summary_lines.append(f"**Failed symbols**: {', '.join(failed_symbols)}")
-              append_provider_routing_summary(summary_lines, data)
-              
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-                  f.write('\n'.join(summary_lines))
-              sys.exit(1)
-
-          if data.get("stale") is True:
-              stale_reason = data.get('stale_reason','(no reason)')
-              error_msg = f"❌ Stale=true: {stale_reason}"
-              print(error_msg)
-              print("--- Note: HTTP 200 with stale=true means last-known-good snapshot was served; Vercel Blob latest was NOT overwritten. ---")
-              summary_lines.append(f"### ❌ Stale Data (refresh did not persist a new latest)")
-              summary_lines.append(f"**Reason**: {stale_reason}")
-              summary_lines.append(f"**Blob latest**: preserved (not replaced on failed refresh)")
-              summary_lines.extend(print_failure_diagnostics(data, "stale response"))
-              
-              if "missing_core_symbols" in data:
-                  summary_lines.append(f"**Missing symbols**: {', '.join(data['missing_core_symbols'])}")
-              if "core_symbol_status" in data:
-                  failed_symbols = [s for s, status in data['core_symbol_status'].items() if not status.get('ok', False)]
-                  if failed_symbols:
-                      summary_lines.append(f"**Failed symbols**: {', '.join(failed_symbols)}")
-              append_provider_routing_summary(summary_lines, data)
-              
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-                  f.write('\n'.join(summary_lines))
-              sys.exit(1)
-
-          # Manual force=1 must persist; scheduled recompute must persist when it ran a full compute
-          sm_check = data.get("serve_metadata") or {}
-          refresh_attempt = sm_check.get("refresh_attempt")
-          refresh_outcome = sm_check.get("refresh_outcome")
-          if refresh_attempt == "force" and refresh_outcome != "computed_and_persisted":
-              err = f"::error::Force refresh did not persist blob latest (refresh_outcome={refresh_outcome})"
-              print(err)
-              if sm_check.get("persist_rejected_reason"):
-                  print(f"persist_rejected_reason: {sm_check.get('persist_rejected_reason')}")
-              print(json.dumps(sm_check, indent=2, default=str))
-              summary_lines.append("### ❌ Force refresh: compute ran but blob latest was NOT updated")
-              summary_lines.append(f"**refresh_outcome**: `{refresh_outcome}`")
-              if sm_check.get("persist_rejected_reason"):
-                  summary_lines.append(f"**persist_rejected_reason**: `{sm_check.get('persist_rejected_reason')}`")
-              summary_lines.append("**Hint**: See Vercel logs for `[GhostRegime] Persist skipped` — often persist gate or append/history failure.")
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-                  f.write('\n'.join(summary_lines))
-              sys.exit(1)
-
-          scheduled_ok_outcomes = (
+          sm = obj(data.get("serve_metadata"))
+          attempt = sm.get("refresh_attempt")
+          outcome = sm.get("refresh_outcome")
+          scheduled_ok = (
               "scheduled_served_persisted_no_fetch",
               "scheduled_recomputed_and_persisted",
               "computed_and_persisted",
           )
-          if refresh_attempt == "scheduled" and refresh_outcome not in scheduled_ok_outcomes:
-              err = f"::error::Scheduled refresh failed (refresh_outcome={refresh_outcome})"
-              print(err)
-              print(json.dumps(sm_check, indent=2, default=str))
-              summary_lines.append("### ❌ Scheduled refresh: unexpected outcome")
-              summary_lines.append(f"**refresh_outcome**: `{refresh_outcome}`")
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-                  f.write('\n'.join(summary_lines))
-              sys.exit(1)
+          failure = None
+          if "error" in data:
+              failure = "API error"
+          elif data.get("stale") is True:
+              failure = "Stale data"
+          elif attempt == "force" and outcome != "computed_and_persisted":
+              failure = "Force refresh did not persist"
+          elif attempt == "scheduled" and outcome not in scheduled_ok:
+              failure = "Unexpected scheduled outcome"
+          elif not ((attempt == "scheduled" and outcome in scheduled_ok) or
+                    (attempt == "force" and outcome == "computed_and_persisted")):
+              failure = "Invalid refresh metadata"
 
-          success_msg = f"✅ OK - Date: {data.get('date')}, Regime: {data.get('regime')}, Source: {data.get('data_source')}"
-          print(success_msg)
-          sm_ok = data.get("serve_metadata")
-          if sm_ok:
-              print("--- serve_metadata (success, raw JSON) ---")
-              print(json.dumps(sm_ok, indent=2, default=str))
-          summary_lines.append("### ✅ Success")
-          summary_lines.append(f"- **Row date**: `{data.get('date')}`")
-          summary_lines.append(f"- **Regime**: `{data.get('regime')}`")
-          summary_lines.append(f"- **data_source**: `{data.get('data_source')}`")
-          sm_lines = format_serve_metadata_lines(sm_ok)
-          if sm_lines:
-              summary_lines.append("")
-              summary_lines.append("#### Serve metadata")
-              summary_lines.extend(sm_lines)
-          summary_lines.append("")
-          summary_lines.append(f"- **risk_score**: `{data.get('risk_score', 'N/A')}`")
-          summary_lines.append(f"- **infl_score**: `{data.get('infl_score', 'N/A')}`")
-          append_provider_routing_summary(summary_lines, data)
-          
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-              f.write('\n'.join(summary_lines))
+          symbols = "SPY GLD HYG IEF EEM TIP TLT UUP PDBC DBC VIX ^VIX BTC-USD".split()
+          missing = [s for s in symbols if s in items(data.get("missing_core_symbols"))]
+          reason = choice(data.get("stale_reason") or data.get("error"),
+                          "TARGET_SESSION_INCOMPLETE INSUFFICIENT_HISTORY TARGET_SESSION_ALREADY_PERSISTED "
+                          "ASOF_REGRESSION STORAGE_LATEST_READ_FAILED STORAGE_HISTORY_READ_FAILED "
+                          "NO_ELIGIBLE_SESSION MARKET_DATA_UNAVAILABLE MISSING_TIEBREAK_INPUT "
+                          "NO_PERSISTED_SNAPSHOT CALENDAR_UNSUPPORTED FUTURE_DATED_PERSISTED")
+          lines = [
+              "## GhostRegime Daily Refresh",
+              "### " + (failure or "Refresh accepted, publication verification pending"),
+              "- Row date: " + day(data.get("date")),
+              "- Target: " + day(sm.get("latest_eligible_session") or data.get("asof_date_attempted")),
+              "- Attempt: " + choice(attempt, "scheduled force"),
+              "- Outcome: " + choice(outcome, " ".join(scheduled_ok) +
+                  " scheduled_stale_carry_forward computed_not_persisted_debug stale_carry_forward_blob_unchanged"),
+              "- Snapshot preserved: " + flag(sm.get("persisted_snapshot_preserved")),
+          ]
+          if failure:
+              lines += ["- Reason: " + reason, "- Missing or invalid: " + (", ".join(missing) or "unspecified")]
+              # The notification reads only this bounded projection, never the private response.
+              with open('/tmp/refresh_failure.txt', 'w') as f:
+                  f.write("\n".join(lines[1:]))
+          else:
+              lines += [
+                  "- Regime: " + choice(data.get("regime"), "GOLDILOCKS REFLATION INFLATION DEFLATION"),
+                  "- Source: " + choice(data.get("data_source"), "persisted computed computed_forced computed_autofix"),
+                  f"- Risk score: {number(data.get('risk_score'), -20, 20)}",
+                  f"- Inflation score: {number(data.get('infl_score'), -20, 20)}",
+              ]
+
+          pd = obj(data.get("provider_diagnostics"))
+          routing = obj(sm.get("etf_provider_routing"))
+          if outcome == "scheduled_served_persisted_no_fetch":
+              lines.append("- No market fetch this run")
+          else:
+              lines += [
+                  "- Marketstack used: " + flag(routing.get("marketstack_used")),
+                  "- Yahoo ETF fallback used: " + flag(routing.get("yahoo_etf_fallback_used")),
+                  "- Stooq browser challenge: " + flag(routing.get("stooq_browser_challenge_detected")),
+              ]
+              routes = {r["symbol"]: choice(r.get("provider"), "Yahoo Stooq Marketstack")
+                        for r in items(routing.get("symbols")) if isinstance(r, dict)
+                        and r.get("symbol") in symbols and r.get("resolved_id")}
+              for sym in symbols:
+                  status = obj(obj(data.get("core_symbol_status")).get(sym))
+                  if sym in routes or status:
+                      provider = routes.get(sym) or choice(status.get("provider"), "Yahoo Stooq Marketstack CBOE AlphaVantage CoinGecko")
+                      lines.append(f"- {sym}: {provider}, obs={number(status.get('obs'))}, last={day(status.get('last_date'))}")
+                  for source in ("stooq", "yahoo", "marketstack"):
+                      probe = obj(obj(pd.get(source + "_probe")).get(sym))
+                      if probe:
+                          result = choice(probe.get("outcome"), "http_not_ok fetch_threw chart_ok csv_ok "
+                              "malformed_json missing_result missing_timestamps missing_close zero_valid_rows "
+                              "stooq_apikey_gate stooq_browser_challenge non_csv_unexpected empty_body header_only zero_parsed_rows")
+                          lines.append(f"- {sym} {source}: HTTP {number(probe.get('http_status'), 100, 599)}, {result}")
+              btc = obj(pd.get("btc_probe"))
+              if btc:
+                  lines.append(f"- BTC-USD: rows={number(btc.get('obs_in_fetch'))}, newest={day(btc.get('newest_date'))}")
+                  for entry in items(btc.get("provider_attempts"))[:3]:
+                      source = choice(obj(entry).get("provider"), "yahoo stooq coingecko_public")
+                      result = choice(obj(entry).get("outcome"), "chart_ok missing_close missing_timestamps "
+                                      "zero_valid_rows malformed_json http_not_ok fetch_threw csv_ok prices_ok no_data")
+                      lines.append(f"- BTC-USD {source}: {result}, rows={number(obj(entry).get('rows'))}")
+
+          report = "\n".join(lines)
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              print(report, file=f)
+          if failure:
+              raise SystemExit(1)
           PY
 
       - name: Verify public publication
@@ -406,28 +254,17 @@ jobs:
           if not webhook_url:
               exit(0)
 
-          def redact(text: str) -> str:
-              text = re.sub(r'x-ghostregime-cron\s*[:=]\s*\S+', 'x-ghostregime-cron: [REDACTED]', text, flags=re.I)
-              text = re.sub(r'cron_secret=[^&\s]+', 'cron_secret=[REDACTED]', text, flags=re.I)
-              text = re.sub(r'GHOSTREGIME_CRON_SECRET\s*[:=]\s*\S+', 'GHOSTREGIME_CRON_SECRET=[REDACTED]', text, flags=re.I)
-              text = re.sub(r'Bearer\s+\S+', 'Bearer [REDACTED]', text, flags=re.I)
-              return text
-          
-          # Read responses if available
-          refresh_data = {}
-          verify_data = {}
-          
           try:
-              with open('/tmp/refresh_response.json', 'r') as f:
-                  refresh_data = json.load(f)
-          except Exception:
-              pass
-          
+              with open('/tmp/refresh_failure.txt') as f:
+                  refresh_failure = f.read(800)
+          except OSError:
+              refresh_failure = ""
+
           try:
-              with open('/tmp/verify_result.json', 'r') as f:
+              with open('/tmp/verify_result.json') as f:
                   verify_data = json.load(f)
-          except Exception:
-              pass
+          except (OSError, ValueError):
+              verify_data = {}
 
           guard_classification = os.environ.get('GUARD_CLASSIFICATION') or ''
           
@@ -453,57 +290,21 @@ jobs:
                       "text": "*Outcome*: `required_configuration_missing`\n*Detail*: Seed file or GHOSTREGIME_CRON_SECRET missing. This is a failed run, not a healthy skip."
                   }
               })
-          elif verify_data:
-              message["blocks"].append({
-                  "type": "section",
-                  "text": {
-                      "type": "mrkdwn",
-                      "text": redact(
-                          f"*Verification outcome*: `{verify_data.get('classification', 'unknown')}`\n"
-                          f"*Expected date*: `{verify_data.get('expectedDate', '—')}`\n"
-                          f"*Observed today*: `{verify_data.get('observedTodayDate', '—')}`\n"
-                          f"*Observed health*: `{verify_data.get('observedHealthDate', '—')}`\n"
-                          f"*Attempts*: `{verify_data.get('attempts', '—')}`\n"
-                          f"*Elapsed*: `{verify_data.get('elapsedMs', '—')}ms`\n"
-                          f"*Reason*: {verify_data.get('reason', 'N/A')}"
-                      )
-                  }
-              })
-          elif refresh_data.get("error"):
-              message["blocks"].append({
-                  "type": "section",
-                  "text": {
-                      "type": "mrkdwn",
-                      "text": redact(
-                          f"*Error*: {refresh_data.get('error')}\n*Message*: {refresh_data.get('message', 'N/A')}"
-                      )
-                  }
-              })
-              if refresh_data.get("missing_core_symbols"):
-                  message["blocks"].append({
-                      "type": "section",
-                      "text": {
-                          "type": "mrkdwn",
-                          "text": f"*Missing Symbols*: {', '.join(refresh_data['missing_core_symbols'])}"
-                      }
-                  })
-          elif refresh_data.get("stale"):
-              stale_reason = refresh_data.get("stale_reason", "N/A")
-              detail = (refresh_data.get("stale_detail") or "")[:2800]
-              miss = refresh_data.get("missing_core_symbols") or []
-              miss_txt = ", ".join(miss) if miss else ""
-              text = f"*Stale Data*\n*Reason*: {stale_reason}"
-              if detail:
-                  text += f"\n*Detail*: {detail}"
-              if miss_txt:
-                  text += f"\n*Missing / failing symbols*: {miss_txt}"
-              message["blocks"].append({
-                  "type": "section",
-                  "text": {
-                      "type": "mrkdwn",
-                      "text": redact(text)
-                  }
-              })
+          elif isinstance(verify_data, dict) and verify_data:
+              outcome = verify_data.get("classification")
+              if outcome not in ("refresh_or_persistence_failure", "persist_claimed_verification_failed",
+                                 "invalid_or_unexpected_response", "required_configuration_missing"):
+                  outcome = "unknown"
+              details = [f"Verification outcome: {outcome}"]
+              for key in ("expectedDate", "observedTodayDate", "observedHealthDate", "attempts", "elapsedMs"):
+                  value = str(verify_data.get(key))
+                  if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}" if key.endswith("Date") else r"[0-9]{1,9}", value):
+                      details.append(f"{key}: {value}")
+              message["blocks"].append({"type": "section", "text": {
+                  "type": "plain_text", "text": "\n".join(details)}})
+          elif refresh_failure:
+              message["blocks"].append({"type": "section", "text": {
+                  "type": "plain_text", "text": refresh_failure}})
           else:
               message["blocks"].append({
                   "type": "section",
@@ -526,6 +327,9 @@ jobs:
               data=json.dumps(message).encode('utf-8'),
               headers={'Content-Type': 'application/json'}
           )
-          urllib.request.urlopen(req)
+          try:
+              urllib.request.urlopen(req)
+          except Exception:
+              raise SystemExit("::error::Slack notification failed") from None
           PY
 
