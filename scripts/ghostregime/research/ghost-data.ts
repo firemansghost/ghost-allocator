@@ -254,3 +254,55 @@ export function rawRatioAsOf(
   return { target, cutoffUtc: top.cutoffUtc, points, ratioReturn: factor - 1,
     excludedLate: { numerator: top.excludedLate, denominator: bottom.excludedLate } };
 }
+
+/** One synthetic evidence decision. No trading rule, order or assumed fill. */
+export function syntheticDecision(input: {
+  numerator: RawArchive;
+  denominator: RawArchive;
+  first: string;
+  target: string;
+  nextDayClock: string;
+  decidedUtc: string;
+  publishedUtc: string;
+  receivedUtc: string;
+  orderLeadMinutes: number;
+}) {
+  const { numerator, denominator, first, target, nextDayClock,
+    decidedUtc, publishedUtc, receivedUtc, orderLeadMinutes } = input;
+  const evidence = rawRatioAsOf(numerator, denominator, first, target, nextDayClock);
+  if (instant(decidedUtc) < instant(evidence.cutoffUtc)) throw new Error('BEFORE_INFORMATION_CUTOFF');
+  const received = availability(instant(decidedUtc), publishedUtc, receivedUtc);
+  // Keep the assumed deadline inside even the shortest supported equity session.
+  if (!Number.isInteger(orderLeadMinutes) || orderLeadMinutes < 1 || orderLeadMinutes >= 210) {
+    throw new Error('INVALID_ORDER_LEAD');
+  }
+
+  // Never include retrospective exclusion counts or extra archive fields in decision inputs.
+  function receipt(row: Observation) {
+    const { instrument, provider, venue, lane, vintage } = row.series;
+    return { instrument, provider, venue, lane, vintage, endUtc: row.endUtc, value: row.value,
+      publishedUtc: row.publishedUtc, firstSeenUtc: row.firstSeenUtc, final: row.final };
+  }
+  const points = evidence.points.map(p => ({ session: p.session, ratio: p.ratio,
+    numerator: receipt(p.numerator), denominator: receipt(p.denominator) }));
+
+  const missedSessions: string[] = [];
+  for (let day = addCalendarDaysIso(target, 1); isDateWithinCalendarCoverage(day);
+    day = addCalendarDaysIso(day, 1)) {
+    if (!getUsEquitySessionInfo(day)) continue;
+    const [{ closeUtc }] = sessionMarks(day, day, nextDayClock);
+    const deadline = instant(closeUtc) - orderLeadMinutes * 60_000;
+    if (received >= deadline) {
+      missedSessions.push(day);
+      continue;
+    }
+    return {
+      schema: 'synthetic-raw-ratio-v1' as const, target, cutoffUtc: evidence.cutoffUtc,
+      decidedUtc, publishedUtc, receivedUtc, points, ratioReturn: evidence.ratioReturn,
+      execution: { convention: 'first-subsequent-close-strict-deadline' as const,
+        orderLeadMinutes, missedSessions, session: day,
+        orderDeadlineUtc: new Date(deadline).toISOString(), earliestCloseUtc: closeUtc },
+    };
+  }
+  throw new Error('NO_SUPPORTED_EXECUTION_SESSION');
+}
