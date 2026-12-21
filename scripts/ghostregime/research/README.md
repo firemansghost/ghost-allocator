@@ -127,3 +127,40 @@ npm run ghostregime:r7:study -- --snapshot .local/ghostregime-r7/r7b0-20260902-2
 ```
 
 The real study command is one-shot. Do not rerun it under this authorization. R7C does not change production 60/30/10 or authorize an R7D product decision.
+
+## Offline provider study (GR2-3E/F)
+
+Use `compareProviderPanels(target, { yahoo, marketstack, kraken, controls })` for one
+US equity session. Supply normalized MarketDataPoint arrays. Yahoo covers the
+eight Marketstack ETFs plus BTC-USD. Supply the same ETFs from Marketstack,
+BTC-USD from Kraken, and one fixed VIX and PDBC history in controls.
+Use the last 400 US sessions for each equity series and 400 calendar days
+for BTC, inclusive of target, oldest first, dated at UTC midnight. Exclude
+the forming BTC candle before selecting the window. The caller must separately
+establish identity, raw USD close basis, corporate actions, completed interval
+semantics and a common information cutoff. Never splice providers or fill gaps.
+
+Returns are rebuilt per series. TR126 and TR252 use production observation
+counts, and 63-return volatility uses the production annualization even for
+BTC. Inspect candidate minus Yahoo relative close gaps in basis points, paired
+metrics, individual core votes, tie breaks, regime, VAMS states and actual
+weights. Compare the two single substitutions and their combination to Yahoo.
+The existing research adapter runs with empty satellite observations. This
+isolates provider sensitivity and cannot reconstruct a historical deployment.
+Keep all real inputs and derived reports private. Matching output for one
+session cannot establish parity over time.
+
+Use `simulateV2Batch` on one reconciled, inclusive usage snapshot before
+considering a batch. Discard the whole plan on failure. The simulation
+cannot reserve across invocations, processes or other clients. A future live
+runner needs shared durable reservation before sending, serialized attempts,
+no retries or redirects, stop on first anomaly, and reconciliation including
+ambiguous attempts. The simulated guard is independent of production settings.
+
+For prospective research, record each complete response receipt in UTC at
+retrieval. Use `assessV2Observation` with an independently fixed next-day
+cutoff (canonical ISO UTC including milliseconds). Evaluate evening and
+morning cutoffs separately, including Saturdays. An invalid page throws.
+An absent poll is unknown. A late success cannot establish a prior outage
+or timely delivery. Track revisions separately. No scheduling or collection
+is included. The focused tests use synthetic prices only.

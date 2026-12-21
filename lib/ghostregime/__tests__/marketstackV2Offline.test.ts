@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from '../marketstackEod';
-import { parseV2Eod, simulateV2Budget } from '../../../scripts/ghostregime/research/marketstack-v2';
+import { assessV2Observation, parseV2Eod, simulateV2Batch, simulateV2Budget } from '../../../scripts/ghostregime/research/marketstack-v2';
 
 const spec = { symbol: 'SPY', exchange: 'ARCX', first: '2026-12-14', target: '2026-12-18' };
 const rows = [14, 15, 16, 17, 18].map(day => ({
@@ -93,4 +93,29 @@ it('blocks at both monthly ceilings and respects holiday windows', () => {
   assert.throws(() => budget.reserve({ ...holiday, first: '2026-11-26' }, enabled), /INVALID_WINDOW/);
   assert.throws(() => budget.reserve({ ...holiday, symbol: 'PDBC' }, enabled), /INVALID_IDENTITY/);
   assert.equal(budget.reserve(holiday, enabled).params.limit, 2);
+});
+
+it('preflights the entire proposed batch and never releases a partial plan', () => {
+  const windows = [...MARKETSTACK_ETF_FALLBACK_SYMBOLS].map(symbol => ({
+    ...spec, symbol, exchange: ['IEF', 'TLT'].includes(symbol) ? 'XNAS' : 'ARCX',
+  }));
+  const exact = { ...usage, accountUsed: 7992, regimeUsed: 192 };
+  const plans = simulateV2Batch(exact, usage.cycle, windows, enabled);
+  assert.equal(plans[7].accountUsed, 8000);
+  assert.equal(plans[7].regimeUsed, 200);
+  for (const delta of [{ accountUsed: 7993 }, { regimeUsed: 193 }, { reservedSymbols: ['GLD'] }]) {
+    assert.throws(() => simulateV2Batch({ ...exact, ...delta }, usage.cycle, windows, enabled), /BLOCKED/);
+  }
+  assert.throws(() => simulateV2Batch(exact, usage.cycle, [spec, spec], enabled), /RETRY_BLOCKED/);
+  assert.deepEqual(exact.reservedSymbols, []);
+});
+
+it('separates cutoff evidence from later success and requires a complete page', () => {
+  const cutoff = '2026-12-19T03:30:00.000Z';
+  const later = '2026-12-19T12:30:00.000Z';
+  assert.equal(assessV2Observation(spec, body, cutoff, cutoff).evidence, 'observed_by_cutoff');
+  assert.equal(assessV2Observation(spec, body, later, cutoff).evidence, 'unknown_at_cutoff');
+  assert.throws(() => assessV2Observation(spec, body, '2026-12-18T00:00:00.000Z', cutoff), /INVALID/);
+  assert.throws(() => assessV2Observation(spec, body, later, 'bad'), /INVALID/);
+  assert.throws(() => assessV2Observation(spec, { ...body, data: [] }, later, cutoff), /INCOMPLETE/);
 });
