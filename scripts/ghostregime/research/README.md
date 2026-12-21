@@ -186,3 +186,32 @@ reservation. Failures return no partial model output. Keep derived reports
 private. Use only the receipt for operational logging. Changed fields flag
 model disagreements against Yahoo, while differences retain continuous
 metrics including absolute distance to the nearest VAMS boundary.
+
+### Calculation-window integrity (offline)
+
+Run `node --import tsx lib/ghostregime/__tests__/calculationWindows.test.ts`.
+Call `inspectCalculationWindows(marketData, target, vixSessions)` with one
+normalized panel, a US session key and optionally the 21 independent VIX
+session keys ending at target, oldest first. Never derive those keys from
+the rows under test. Fixtures exercise calendar handling only.
+
+The existing scheduled input validator runs first. A blocked result means
+a required check failed. A review result means no blocking finding but
+unresolved evidence. Neither a review nor a clean result authorizes a write.
+Dates use UTC keys. The report contains no raw price or return values.
+
+- Require 400 observations for each VAMS driver, including at least 400
+  recognized equity sessions for SPY and GLD. Check exact continuity of
+  the active 252 (calendar days for BTC) and all 63 changes from the last
+  64 closes. Absolute return tolerance is 1e-12. Flag zero volatility for review.
+- Within the expected 400-date calendar, flag older gaps for review if
+  enough valid observations remain. Baseline duplicate and price checks
+  still apply. Insufficient calendar coverage blocks the inspection.
+- Check the other ETF windows against 63 expected sessions. Compare
+  the actual last 63 dates in each ratio pair as well. A shared gap can
+  pass a pairwise comparison while failing the calendar check.
+- Preserve the existing VIX minimum and test its 21-observation window
+  separately. Without independent VIX dates, report review.
+
+This diagnostic does not change production validation or the strict complete
+panel requirement for the separate provider comparison.
