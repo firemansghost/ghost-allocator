@@ -494,3 +494,35 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/today
 
 
 
+
+## Optional scheduled window shadow
+
+Disabled unless the server environment value `GHOSTREGIME_WINDOW_SHADOW`
+is exactly `true`. Enabling is a separate operational decision. No workflow
+edit, new schedule or additional provider credentials are needed. Leave
+unset or remove the opt-in to disable on the next deployment.
+
+For each scheduled execution that obtains a panel, look for one best-effort
+server log event `ghostregime_window_shadow_v1` with the target date. The
+observer runs synchronously after the engine's write decision. It can add
+latency. It cannot initiate storage or provider requests. No fields are
+added to responses, snapshots or history. Public reads, debug, force,
+preflight exits and failures before a panel is returned have no receipt.
+Missing logs are unknown. Do not rerun a refresh to obtain a receipt.
+
+- `writesCompleted` means all three engine writes returned successfully.
+  False can include partial writes. Always verify publication independently.
+- `blocked` reports an input rejection under the diagnostic rules. Investigate
+  these first when writes completed. Existing baseline input rejections can
+  also yield this status. Compare the scheduled workflow and stored target.
+- `review` reports unresolved checks. Runtime has no independent VIX session
+  list, so even otherwise valid panels report `VIX:vix_calendar_unverified`.
+  Check for additional warnings such as older gaps and zero volatility.
+- `clean` means no diagnostic finding. It never grants permission to publish.
+- `inspection_error` and `skipped_size` (over 10,000 rows) are unknowns.
+  Errors and warnings are grouped by instrument or pair and reason. No
+  prices, raw errors, provider payloads or URLs belong in these logs.
+
+The current scheduled validator remains authoritative. No evidence is
+collected while the flag is off. Review reports across completed sessions
+before proposing any publication rule change.

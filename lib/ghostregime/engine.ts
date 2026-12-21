@@ -3,6 +3,7 @@
  * Main orchestration for replay and computed modes
  */
 
+import { recordWindowShadow } from './windowShadow';
 import { formatISO, parseISO, isBefore } from 'date-fns';
 import type {
   GhostRegimeRow,
@@ -612,6 +613,7 @@ export async function getGhostRegimeToday(
   // First compute-attempt context for the outer catch — never refetch just to rebuild diagnostics
   let firstFetchStart: Date | undefined;
   let firstFetchEnd: Date | undefined;
+  let writesCompleted = false;
   let firstMarketData: MarketDataPoint[] | undefined;
   let firstProviderDiagnostics: ProviderDiagnostics | undefined;
   let firstAsofDate: Date | null | undefined;
@@ -1117,6 +1119,7 @@ export async function getGhostRegimeToday(
           version: MODEL_VERSION,
           lastUpdated: runDateUtc,
         });
+        writesCompleted = true;
         refreshOutcome = scheduledRefresh ? 'scheduled_recomputed_and_persisted' : 'computed_and_persisted';
         persistedSnapshotPreserved = false;
       } else {
@@ -1222,6 +1225,11 @@ export async function getGhostRegimeToday(
     }
     
     throw new Error('GHOSTREGIME_NOT_READY');
+  } finally {
+    // Observe only an already fetched scheduled panel, after all publication decisions.
+    if (scheduledRefresh && !includeDebug && !force && scheduledTargetSession && firstMarketData) {
+      recordWindowShadow(firstMarketData, scheduledTargetSession, writesCompleted);
+    }
   }
 }
 
