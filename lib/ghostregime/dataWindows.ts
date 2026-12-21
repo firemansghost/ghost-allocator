@@ -7,6 +7,19 @@
 import type { MarketDataPoint } from './types';
 import { TR_21, TR_63, TR_126, TR_252 } from './config';
 
+export function calculateReturn(prevClose: number, currentClose: number): number {
+  if (prevClose === 0) return 0;
+  return (currentClose - prevClose) / prevClose;
+}
+
+/** Finish one provider series. Keep duplicate dates visible to the session validator. */
+export function chronologicalReturns(rows: MarketDataPoint[]): MarketDataPoint[] {
+  const ordered = [...rows].sort((a, b) => a.date.getTime() - b.date.getTime());
+  return ordered.map((row, i) => ({
+    ...row, returns: i === 0 ? 0 : calculateReturn(ordered[i - 1].close, row.close),
+  }));
+}
+
 /**
  * Get last N observations from sorted data array
  */

@@ -3,6 +3,7 @@
  * Mocked providers + isolated local storage only — no live network / blob.
  */
 
+import { addCalendarDaysIso, isDateWithinCalendarCoverage, isUsEquityTradingSession } from '../usEquityCalendar';
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import {
@@ -85,15 +86,18 @@ function seriesEndingAt(
   count: number,
   timeSuffix = 'T00:00:00.000Z'
 ): MarketDataPoint[] {
-  const endMidnight = new Date(`${endDateKey}T00:00:00.000Z`);
   const out: MarketDataPoint[] = [];
-  for (let i = count - 1; i >= 0; i -= 1) {
-    const d = new Date(endMidnight.getTime() - i * 24 * 60 * 60 * 1000);
-    const key = d.toISOString().split('T')[0];
-    const instant = i === 0 ? `${endDateKey}${timeSuffix}` : `${key}T00:00:00.000Z`;
-    const close = 100 + (count - i) * 0.02;
-    const returns = i === count - 1 ? 0 : 0.0002;
-    out.push(point(symbol, instant, close, returns));
+  let key = endDateKey;
+  for (let i = 0; i < count; i++) {
+    const instant = key + (i === 0 ? timeSuffix : 'T00:00:00.000Z');
+    out.unshift(point(symbol, instant, 100 + (count - i) * 0.02));
+    do {
+      key = addCalendarDaysIso(key, -1);
+      if (!isDateWithinCalendarCoverage(key)) throw new Error('fixture outside calendar');
+    } while (symbol !== MARKET_SYMBOLS.BTC_USD && !isUsEquityTradingSession(key));
+  }
+  for (let i = 1; i < out.length; i++) {
+    out[i].returns = (out[i].close - out[i - 1].close) / out[i - 1].close;
   }
   return out;
 }
@@ -295,6 +299,26 @@ describe('scheduled publication integrity (engine)', () => {
     assert.strictEqual(second.cash, priorTip.cash);
     assert.notStrictEqual(second.date, priorTip.date);
   });
+
+  for (const problem of ['missing return', 'interior gap']) {
+    it(`preserves latest and history for a VAMS ${problem}`, async () => {
+      const md = fullMandatoryAt(TARGET);
+      const index = md.findIndex(r => r.symbol === 'GLD' && marketPointDateKey(r.date) === PRIOR);
+      assert.ok(index >= 0);
+      if (problem === 'missing return') delete md[index].returns;
+      else md.splice(index, 1);
+      defaultMarketDataProvider.getHistoricalPrices = async () => md;
+      writeFileSync(HISTORY_PATH, JSON.stringify(baseRow(PRIOR)) + '\n');
+      const latest = readFileSync(LATEST_PATH);
+      const history = readFileSync(HISTORY_PATH);
+      const { getGhostRegimeToday } = await import('../engine');
+      const row = await withFrozenNow(RUN_AFTER_MONDAY, () => getGhostRegimeToday(false, false, true));
+      assert.equal(row.serve_metadata?.refresh_outcome, 'scheduled_stale_carry_forward');
+      assert.equal(row.date, PRIOR);
+      assert.ok(readFileSync(LATEST_PATH).equals(latest));
+      assert.ok(readFileSync(HISTORY_PATH).equals(history));
+    });
+  }
 
   it('equal-close duplicate observation fails closed without writing', async () => {
     let md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');

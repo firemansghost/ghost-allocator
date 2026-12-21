@@ -2,6 +2,7 @@
  * Target-session completeness — shared observation boundary with compute filters
  */
 
+import { addCalendarDaysIso, isDateWithinCalendarCoverage, isUsEquityTradingSession } from '../usEquityCalendar';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import type { MarketDataPoint } from '../types';
@@ -35,13 +36,18 @@ function seriesEndingAt(
   count: number,
   timeSuffix = 'T00:00:00.000Z'
 ): MarketDataPoint[] {
-  const endMidnight = new Date(`${endDateKey}T00:00:00.000Z`);
   const out: MarketDataPoint[] = [];
-  for (let i = count - 1; i >= 0; i -= 1) {
-    const d = new Date(endMidnight.getTime() - i * 24 * 60 * 60 * 1000);
-    const key = d.toISOString().split('T')[0];
-    const instant = i === 0 ? `${endDateKey}${timeSuffix}` : `${key}T00:00:00.000Z`;
-    out.push(point(symbol, instant, 100 + (count - i) * 0.01));
+  let key = endDateKey;
+  for (let i = 0; i < count; i++) {
+    const instant = key + (i === 0 ? timeSuffix : 'T00:00:00.000Z');
+    out.unshift(point(symbol, instant, 100 + (count - i) * 0.01));
+    do {
+      key = addCalendarDaysIso(key, -1);
+      if (!isDateWithinCalendarCoverage(key)) throw new Error('fixture outside calendar');
+    } while (symbol !== MARKET_SYMBOLS.BTC_USD && !isUsEquityTradingSession(key));
+  }
+  for (let i = 1; i < out.length; i++) {
+    out[i].returns = (out[i].close - out[i - 1].close) / out[i - 1].close;
   }
   return out;
 }
@@ -90,7 +96,8 @@ describe('observation boundary', () => {
     md = md.filter(
       (p) => !(p.symbol === MARKET_SYMBOLS.SPY && marketPointDateKey(p.date) === target)
     );
-    md.push(point(MARKET_SYMBOLS.SPY, '2026-12-01T14:30:00.000Z', 111));
+    const prior = getDataForSymbol(md, MARKET_SYMBOLS.SPY).at(-1)!.close;
+    md.push({ ...point(MARKET_SYMBOLS.SPY, '2026-12-01T14:30:00.000Z', 111), returns: (111 - prior) / prior });
     const r = validateTargetSessionCompleteness({
       marketData: md,
       targetSessionDate: target,
@@ -209,7 +216,7 @@ describe('observation boundary', () => {
   it('duplicate historical session keys cannot satisfy window sufficiency', () => {
     let md = fullMandatoryAt(target, 420, 'T14:30:00.000Z');
     // Duplicate an interior history key (not the target) for SPY.
-    md.push(point(MARKET_SYMBOLS.SPY, '2026-11-15T00:00:00.000Z', 105));
+    md.push(point(MARKET_SYMBOLS.SPY, '2026-11-16T00:00:00.000Z', 105));
     const r = validateTargetSessionCompleteness({
       marketData: md,
       targetSessionDate: target,

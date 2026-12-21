@@ -18,8 +18,8 @@
 import { formatISO } from 'date-fns';
 import type { GhostRegimeRow, MarketDataPoint } from './types';
 import { MARKET_SYMBOLS, VAMS_MIN_OBSERVATIONS_AT_ASOF } from './config';
-import { getDataForSymbol, hasSufficientData, TR_21, TR_63 } from './dataWindows';
-import { isIsoCalendarDate } from './usEquityCalendar';
+import { calculateReturn, getDataForSymbol, hasSufficientData, TR_21, TR_63 } from './dataWindows';
+import { addCalendarDaysIso, isIsoCalendarDate, isDateWithinCalendarCoverage, isUsEquityTradingSession } from './usEquityCalendar';
 
 /** Symbols that must share the US equity target session as-of (engine coreSymbols). */
 export const TARGET_SESSION_CORE_SYMBOLS = [
@@ -257,6 +257,21 @@ export function persistedSnapshotIdentity(
   ].join('|');
 }
 
+/** A count alone can hide an interior gap or an off-calendar replacement. */
+function completeVamsWindow(rows: MarketDataPoint[], symbol: string, target: string): boolean {
+  let day = target;
+  let i = rows.length - 1;
+  while (i >= rows.length - VAMS_MIN_OBSERVATIONS_AT_ASOF) {
+    if (!isDateWithinCalendarCoverage(day)) return false;
+    if (symbol === MARKET_SYMBOLS.BTC_USD || isUsEquityTradingSession(day)) {
+      if (marketPointDateKey(rows[i].date) !== day) return false;
+      i--;
+    }
+    day = addCalendarDaysIso(day, -1);
+  }
+  return true;
+}
+
 export function validateTargetSessionCompleteness(args: {
   marketData: MarketDataPoint[];
   targetSessionDate: string;
@@ -380,8 +395,20 @@ export function validateTargetSessionCompleteness(args: {
   }
   for (const symbol of TARGET_SESSION_VAMS_SYMBOLS) {
     const rows = getDataForSymbol(bounded, symbol).filter((d) => d.date <= asofDate);
-    if (rows.length < VAMS_MIN_OBSERVATIONS_AT_ASOF) {
+    if (rows.length < VAMS_MIN_OBSERVATIONS_AT_ASOF || !completeVamsWindow(rows, symbol, target)) {
       historyGaps.push(`${symbol}:VAMS`);
+      continue;
+    }
+    // Only the last 63 returns feed volatility. A genuine zero is valid.
+    for (let i = rows.length - TR_63; i < rows.length; i++) {
+      const expected = calculateReturn(rows[i - 1].close, rows[i].close);
+      const actual = rows[i].returns;
+      if (typeof actual !== 'number' || !Number.isFinite(actual) || !Number.isFinite(expected) ||
+          Math.abs(actual - expected) > 1e-12) {
+        return { ok: false, targetSessionDate: target, candidateAsofDate: target,
+          missingSymbols: [symbol], reason: 'invalid_history_observation',
+          detail: `${symbol}:invalid_vams_return` };
+      }
     }
   }
   if (historyGaps.length > 0) {
