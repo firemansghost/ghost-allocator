@@ -96,3 +96,29 @@ export function simulateV2Budget(usage: Usage, expectedCycle: string) {
     },
   };
 }
+
+/** All-or-none plan on a disposable copy. No durable or account-wide lock. */
+export function simulateV2Batch(
+  usage: Usage, cycle: string, windows: readonly Window[], simulatedEnv: NodeJS.ProcessEnv
+) {
+  const budget = simulateV2Budget(usage, cycle);
+  if (!windows.length || windows.length > 8 || usage.reservedSymbols.length) throw new Error('BATCH_BLOCKED');
+  return Array.from(windows, window => budget.reserve(window, simulatedEnv));
+}
+
+/** A positive sample is an upper bound on first availability. Never infer
+ * availability from an EOD date or from an unobserved scheduled poll.
+ */
+export function assessV2Observation(window: Window, body: unknown, receivedUtc: string, cutoffUtc: string) {
+  const instant = (s: string) => {
+    const t = Date.parse(s);
+    if (!Number.isFinite(t) || new Date(t).toISOString() !== s ||
+        t < Date.parse(window.target) + 86400000) throw new Error('INVALID_OBSERVATION_TIME');
+    return t;
+  };
+  const received = instant(receivedUtc);
+  const cutoff = instant(cutoffUtc);
+  const rows = parseV2Eod(window, body);
+  return { symbol: window.symbol, target: window.target, count: rows.length, receivedUtc, cutoffUtc,
+    evidence: received <= cutoff ? 'observed_by_cutoff' : 'unknown_at_cutoff' };
+}
