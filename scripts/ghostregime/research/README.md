@@ -164,3 +164,25 @@ morning cutoffs separately, including Saturdays. An invalid page throws.
 An absent poll is unknown. A late success cannot establish a prior outage
 or timely delivery. Track revisions separately. No scheduling or collection
 is included. The focused tests use synthetic prices only.
+
+### Replay a capture offline
+
+Run `node --import tsx lib/ghostregime/__tests__/providerBatch.test.ts` for the
+synthetic exercise. The reusable entry point is `offlineBatch(usage, cycle,
+vintage)(packets)`. Pass prior commitments including earlier attempts against
+the same target. Even one prior Marketstack symbol blocks a second full batch.
+The reservation is simulated in memory. A new instance has no shared lock.
+
+Supply one ordered fixture per instrument, common vintage and elapsed integer
+milliseconds from batch start. Order is Yahoo ETFs (fallback set order), VIX,
+PDBC, BTC-USD, then Kraken BTC-USD and Marketstack ETFs in the same ETF order.
+Only pass normalized, completed bars. The upstream adapter must separately
+establish listing, currency, corporate actions, interval boundaries, Kraken
+trade counts and provisional-tail exclusion. The runner validates the complete
+calendar before slicing the ten rolling targets. No network transport exists.
+
+The receipt counts simulated attempts separately from the full planned
+reservation. Failures return no partial model output. Keep derived reports
+private. Use only the receipt for operational logging. Changed fields flag
+model disagreements against Yahoo, while differences retain continuous
+metrics including absolute distance to the nearest VAMS boundary.
