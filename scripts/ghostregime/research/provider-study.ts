@@ -2,27 +2,19 @@
  * The caller must verify instrument identity, close basis and interval boundaries.
  * No collection, publication, routing, or production state writes.
  */
-import { MARKET_SYMBOLS, TR_126, TR_252, TR_63, VAMS_MIN_OBSERVATIONS_AT_ASOF } from '../../../lib/ghostregime/config';
+import { MARKET_SYMBOLS, TR_126, TR_252, TR_63 } from '../../../lib/ghostregime/config';
 import { calculateStdDev, calculateTR, getReturnsForWindow } from '../../../lib/ghostregime/dataWindows';
 import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from '../../../lib/ghostregime/marketstackEod';
 import { computeOptionBVotes } from '../../../lib/ghostregime/regimeCore';
 import type { MarketDataPoint } from '../../../lib/ghostregime/types';
-import { addCalendarDaysIso, isDateWithinCalendarCoverage, isUsEquityTradingSession } from '../../../lib/ghostregime/usEquityCalendar';
+import { isUsEquityTradingSession } from '../../../lib/ghostregime/usEquityCalendar';
 import { computeVamsScore } from '../../../lib/ghostregime/vams';
+import { studyCalendar } from './study-calendar';
 import { computeResearchModelState } from './model-state';
 
 const btc = MARKET_SYMBOLS.BTC_USD;
 const etfs = [...MARKETSTACK_ETF_FALLBACK_SYMBOLS];
 const controls = [MARKET_SYMBOLS.VIX, MARKET_SYMBOLS.PDBC];
-
-function calendar(target: string, daily: boolean) {
-  const days: string[] = [];
-  for (let day = target; days.length < VAMS_MIN_OBSERVATIONS_AT_ASOF; day = addCalendarDaysIso(day, -1)) {
-    if (!isDateWithinCalendarCoverage(day)) throw new Error('CALENDAR_EXHAUSTED');
-    if (daily || isUsEquityTradingSession(day)) days.push(day);
-  }
-  return days.reverse();
-}
 
 function finite(n: number) {
   if (!Number.isFinite(n)) throw new Error('NONFINITE_RESULT');
@@ -70,8 +62,8 @@ export async function compareProviderPanels(target: string, input: {
   controls: MarketDataPoint[];
 }) {
   if (!isUsEquityTradingSession(target)) throw new Error('INVALID_TARGET');
-  const sessions = calendar(target, false);
-  const daily = calendar(target, true);
+  const sessions = studyCalendar(target, false);
+  const daily = studyCalendar(target, true);
   const read = (rows: MarketDataPoint[], symbols: string[]) => panel(rows, symbols, sessions, daily);
   const base = read(input.yahoo, [...etfs, btc]);
   const stocks = read(input.marketstack, etfs);
