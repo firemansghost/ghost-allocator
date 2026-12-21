@@ -5,6 +5,7 @@
  * AlphaVantage (PDBC with DBC/Stooq fallback)
  */
 
+import { calculateReturn, chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
 import {
@@ -59,14 +60,6 @@ export interface MarketDataProvider {
     endDate: Date
   ): Promise<MarketDataPoint[]>;
   getLatestPrice(symbol: string): Promise<MarketDataPoint | null>;
-}
-
-/**
- * Calculate close-to-close return (NOT total return)
- */
-function calculateReturn(prevClose: number, currentClose: number): number {
-  if (prevClose === 0) return 0;
-  return (currentClose - prevClose) / prevClose;
 }
 
 /**
@@ -261,7 +254,6 @@ async function fetchStooqData(
     }
 
     const data: MarketDataPoint[] = [];
-    let prevClose: number | null = null;
 
     for (let i = 1; i < lines.length; i++) {
       const parts = lines[i].split(',');
@@ -274,19 +266,10 @@ async function fetchStooqData(
       if (isNaN(close)) continue;
 
       const date = new Date(dateStr);
-      const returns = prevClose !== null ? calculateReturn(prevClose, close) : 0;
-
-      data.push({
-        symbol,
-        date,
-        close,
-        returns,
-      });
-
-      prevClose = close;
+      data.push({ symbol, date, close });
     }
 
-    const sorted = data.sort((a, b) => a.date.getTime() - b.date.getTime());
+    const sorted = chronologicalReturns(data);
     if (sorted.length === 0) {
       return {
         data: [],
@@ -354,7 +337,6 @@ async function fetchCboeVix(
     }
 
     const data: MarketDataPoint[] = [];
-    let prevClose: number | null = null;
 
     // Parse data rows (skip header)
     for (let i = 1; i < lines.length; i++) {
@@ -380,20 +362,11 @@ async function fetchCboeVix(
       const close = parseFloat(closeStr);
       if (isNaN(close)) continue;
 
-      const returns = prevClose !== null ? calculateReturn(prevClose, close) : 0;
-
-      data.push({
-        symbol: MARKET_SYMBOLS.VIX,
-        date,
-        close,
-        returns,
-      });
-
-      prevClose = close;
+      data.push({ symbol: MARKET_SYMBOLS.VIX, date, close });
     }
 
     // Sort by date ascending
-    const sortedData = data.sort((a, b) => a.date.getTime() - b.date.getTime());
+    const sortedData = chronologicalReturns(data);
 
     return {
       data: sortedData,
