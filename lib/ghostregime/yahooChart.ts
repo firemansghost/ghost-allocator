@@ -2,6 +2,7 @@
  * Yahoo Finance chart API — daily close series for GhostRegime (BTC-USD bootstrap + ETF fallback).
  */
 
+import { chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
 
@@ -23,11 +24,6 @@ export interface YahooChartDebug {
   outcome: YahooChartOutcome;
   body_preview?: string;
   rows_parsed?: number;
-}
-
-function calculateReturn(prevClose: number, currentClose: number): number {
-  if (prevClose === 0) return 0;
-  return (currentClose - prevClose) / prevClose;
 }
 
 export function buildYahooChartUrl(
@@ -98,7 +94,6 @@ export function parseYahooChartBody(
   const startMs = startDate.getTime();
   const endMs = endDate.getTime();
   const rows: MarketDataPoint[] = [];
-  let prevClose: number | null = null;
 
   const len = Math.min(timestamps.length, closes.length);
   for (let i = 0; i < len; i++) {
@@ -110,17 +105,14 @@ export function parseYahooChartBody(
     const t = date.getTime();
     if (t < startMs || t > endMs) continue;
 
-    const returns = prevClose !== null ? calculateReturn(prevClose, close) : 0;
-    rows.push({ symbol, date, close, returns });
-    prevClose = close;
+    rows.push({ symbol, date, close });
   }
 
   if (rows.length === 0) {
     return { data: [], outcome: 'zero_valid_rows' };
   }
 
-  rows.sort((a, b) => a.date.getTime() - b.date.getTime());
-  return { data: rows, outcome: 'chart_ok' };
+  return { data: chronologicalReturns(rows), outcome: 'chart_ok' };
 }
 
 export async function fetchYahooChart(
