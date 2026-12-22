@@ -7,7 +7,8 @@
 import { NextResponse } from 'next/server';
 import { getStorageAdapter } from '@/lib/ghostregime/persistence';
 import { MODEL_VERSION } from '@/lib/ghostregime/config';
-import { formatISO, parseISO, differenceInDays } from 'date-fns';
+import { formatISO } from 'date-fns';
+import { computeSnapshotAgeDays, GHOSTREGIME_HEALTH_MAX_AGE_DAYS } from '@/lib/ghostregime/scheduledRefresh';
 import { resolveSessionFreshnessFields } from '@/lib/ghostregime/serveMetadata';
 import type { GhostRegimeSessionStatus } from '@/lib/ghostregime/types';
 
@@ -68,14 +69,8 @@ export async function GET(request: Request) {
     }
 
     // Calculate freshness
-    const latestDate = parseISO(latest.date);
-    const todayUtc = new Date();
-    todayUtc.setUTCHours(0, 0, 0, 0);
-    const latestDateUtc = new Date(latestDate);
-    latestDateUtc.setUTCHours(0, 0, 0, 0);
-    
-    const ageDays = differenceInDays(todayUtc, latestDateUtc);
-    const maxAgeDays = 4;
+    const ageDays = computeSnapshotAgeDays(checkedAt, latest.date);
+    const maxAgeDays = GHOSTREGIME_HEALTH_MAX_AGE_DAYS;
     const isFresh = ageDays <= maxAgeDays;
     const sessionFreshness = resolveSessionFreshnessFields(checkedAt, latest.date);
     const computationValid = latest.stale !== true;

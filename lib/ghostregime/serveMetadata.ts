@@ -2,8 +2,7 @@
  * Serve-time metadata for GhostRegime API responses — honesty about refresh vs carry-forward.
  */
 
-import { parseISO } from 'date-fns';
-import { marketPointDateKey } from './targetSession';
+import { computeSnapshotAgeDays, formatRunDateUtc } from './scheduledRefresh';
 import type {
   GhostRegimeRow,
   GhostRegimeServeMetadata,
@@ -19,10 +18,7 @@ import {
 
 /** Calendar days from market snapshot date to this request's run date (UTC date). */
 export function computeMarketSnapshotLagDays(runDateUtc: Date, snapshotDateStr: string): number {
-  const runDay = parseISO(`${marketPointDateKey(runDateUtc)}T12:00:00.000Z`);
-  const snapDay = parseISO(`${snapshotDateStr}T12:00:00.000Z`);
-  // Both dates are UTC noon, so host daylight-saving transitions cannot change the lag.
-  return (runDay.getTime() - snapDay.getTime()) / 86_400_000;
+  return computeSnapshotAgeDays(runDateUtc, snapshotDateStr);
 }
 
 export function deriveSessionStatus(
@@ -138,7 +134,7 @@ export function buildServeMetadata(input: {
   latest_eligible_session?: string | null;
   session_status?: GhostRegimeSessionStatus;
 }): GhostRegimeServeMetadata {
-  const runStr = marketPointDateKey(input.runDateUtc);
+  const runStr = formatRunDateUtc(input.runDateUtc);
   const snap = input.row.date;
   const refreshAttempt: GhostRegimeServeMetadata['refresh_attempt'] = input.scheduled
     ? 'scheduled'

@@ -57,6 +57,12 @@ describe('GHOSTREGIME_HEALTH_MAX_AGE_DAYS', () => {
 });
 
 describe('computeSnapshotAgeDays', () => {
+  it('uses UTC days through DST changes and year boundaries, including future dates', () => {
+    assert.equal(computeSnapshotAgeDays(new Date('2026-03-09T00:00:00Z'), '2026-03-06'), 3);
+    assert.equal(computeSnapshotAgeDays(new Date('2026-11-02T23:59:59Z'), '2026-10-30'), 3);
+    assert.equal(computeSnapshotAgeDays(new Date('2026-12-31T23:59:59Z'), '2027-01-01'), -1);
+  });
+
   it('returns 3 for Monday run vs Friday snapshot (weekend-safe)', () => {
     const monday = new Date('2026-06-15T03:30:00.000Z');
     assert.strictEqual(computeSnapshotAgeDays(monday, '2026-06-12'), 3);

@@ -13,7 +13,8 @@
  * 6. Stale/schema on target or behind target → fetch (recovery / new session)
  */
 
-import { parseISO, differenceInDays, formatISO } from 'date-fns';
+import { parseISO } from 'date-fns';
+import { marketPointDateKey } from './targetSession';
 import type { GhostRegimeRow } from './types';
 import {
   compareIsoDates,
@@ -82,12 +83,10 @@ export function isPersistedRowSchemaOutdated(row: GhostRegimeRow | null): boolea
 
 /** Calendar age from snapshot date to run date (UTC midnight), matching health endpoint */
 export function computeSnapshotAgeDays(runDateUtc: Date, snapshotDateStr: string): number {
-  const latestDate = parseISO(snapshotDateStr);
-  const todayUtc = new Date(runDateUtc);
-  todayUtc.setUTCHours(0, 0, 0, 0);
-  const latestDateUtc = new Date(latestDate);
-  latestDateUtc.setUTCHours(0, 0, 0, 0);
-  return differenceInDays(todayUtc, latestDateUtc);
+  const runDay = parseISO(`${formatRunDateUtc(runDateUtc)}T00:00:00Z`);
+  const snapshotDay = parseISO(`${snapshotDateStr}T00:00:00Z`);
+  // UTC midnights stay exactly one day apart across host daylight-saving changes.
+  return (runDay.getTime() - snapshotDay.getTime()) / 86_400_000;
 }
 
 export function isSnapshotFreshByHealthStandard(
@@ -279,7 +278,7 @@ export function evaluateScheduledRefreshPreflight(
   };
 }
 
-/** Build a recent snapshot date string for tests (UTC date) */
+/** UTC run day, independent of the host timezone */
 export function formatRunDateUtc(date: Date): string {
-  return formatISO(date, { representation: 'date' });
+  return marketPointDateKey(date);
 }
