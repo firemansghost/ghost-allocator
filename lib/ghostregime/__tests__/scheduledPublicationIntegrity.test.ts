@@ -219,6 +219,73 @@ describe('scheduled publication integrity (engine)', () => {
     defaultMarketDataProvider.getHistoricalPrices = originalGetHistoricalPrices;
   });
 
+  it('shadow rejection cannot change scheduled writes, output, allocations or fetch count', async t => {
+    const old = process.env.GHOSTREGIME_WINDOW_SHADOW;
+    const logs: string[] = [];
+    t.mock.method(console, 'info', (msg: string) => {
+      if (String(msg).includes('ghostregime_window_shadow_v1')) logs.push(msg);
+    });
+    const { getGhostRegimeToday } = await import('../engine');
+    let calls = 0;
+    // Existing fixture uses calendar days for ETFs. Shadow should disagree.
+    defaultMarketDataProvider.getHistoricalPrices = async () => { calls++; return fullMandatoryAt(TARGET); };
+    const run = () => withFrozenNow(RUN_AFTER_MONDAY, () => getGhostRegimeToday(false, false, true));
+    try {
+      delete process.env.GHOSTREGIME_WINDOW_SHADOW;
+      const initial = captureLocalState();
+      const baseline = await run();
+      const saved = captureLocalState();
+      assert.equal(calls, 1);
+      assert.equal(logs.length, 0);
+      restoreLocalState(initial);
+      process.env.GHOSTREGIME_WINDOW_SHADOW = 'true';
+      const observed = await run();
+      const published = baseline.serve_metadata?.refresh_outcome === 'scheduled_recomputed_and_persisted';
+      assert.deepStrictEqual(observed, baseline);
+      assert.deepStrictEqual(captureLocalState(), saved);
+      assert.equal(calls, 2);
+      assert.equal(logs.length, 1);
+      assert.equal(JSON.parse(logs[0]).status, 'blocked');
+      assert.equal(JSON.parse(logs[0]).writesCompleted, published);
+      writeFileSync(LATEST_PATH, JSON.stringify(baseRow(TARGET)));
+      await run(); // Current tip should skip both fetch and inspection.
+      assert.equal(calls, 2);
+      assert.equal(logs.length, 1);
+    } finally {
+      if (old === undefined) delete process.env.GHOSTREGIME_WINDOW_SHADOW;
+      else process.env.GHOSTREGIME_WINDOW_SHADOW = old;
+    }
+  });
+
+  it('shadow receipt for missing data cannot override stale carry forward', async t => {
+    const old = process.env.GHOSTREGIME_WINDOW_SHADOW;
+    const logs: string[] = [];
+    t.mock.method(console, 'info', (msg: string) => {
+      if (String(msg).includes('ghostregime_window_shadow_v1')) logs.push(msg);
+    });
+    let calls = 0;
+    defaultMarketDataProvider.getHistoricalPrices = async () => {
+      calls++;
+      return fullMandatoryAt(TARGET).filter(r => r.symbol !== 'GLD' || marketPointDateKey(r.date) !== TARGET);
+    };
+    const before = captureLocalState();
+    try {
+      process.env.GHOSTREGIME_WINDOW_SHADOW = 'true';
+      const { getGhostRegimeToday } = await import('../engine');
+      const row = await withFrozenNow(RUN_AFTER_MONDAY, () => getGhostRegimeToday(false, false, true));
+      assert.equal(row.stale, true);
+      assert.equal(row.date, PRIOR);
+      assert.equal(calls, 1);
+      assert.deepStrictEqual(captureLocalState(), before);
+      assert.equal(logs.length, 1);
+      assert.equal(JSON.parse(logs[0]).writesCompleted, false);
+      assert.equal(JSON.parse(logs[0]).status, 'blocked');
+    } finally {
+      if (old === undefined) delete process.env.GHOSTREGIME_WINDOW_SHADOW;
+      else process.env.GHOSTREGIME_WINDOW_SHADOW = old;
+    }
+  });
+
   it('complete mixed-timestamp data publishes target once with matching latest/history', async () => {
     const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
     defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
