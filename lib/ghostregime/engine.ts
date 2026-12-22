@@ -616,6 +616,9 @@ export async function getGhostRegimeToday(
   let firstFetchStart: Date | undefined;
   let firstFetchEnd: Date | undefined;
   let writesCompleted = false;
+  // A thrown write can still have reached storage. Track acknowledgements, never infer rollback.
+  let pendingWrite: 'LATEST_WRITE_UNCONFIRMED' | 'HISTORY_APPEND_UNCONFIRMED' |
+    'METADATA_WRITE_UNCONFIRMED' | undefined;
   let firstMarketData: MarketDataPoint[] | undefined;
   let firstProviderDiagnostics: ProviderDiagnostics | undefined;
   let firstAsofDate: Date | null | undefined;
@@ -1113,12 +1116,16 @@ export async function getGhostRegimeToday(
           ? persistRejectedReason
           : getPersistSnapshotRejection(persistableRow);
       if (persistReject === null) {
+        pendingWrite = 'LATEST_WRITE_UNCONFIRMED';
         await storage.writeLatest(persistableRow);
+        pendingWrite = 'HISTORY_APPEND_UNCONFIRMED';
         await storage.appendToHistory(persistableRow);
+        pendingWrite = 'METADATA_WRITE_UNCONFIRMED';
         await storage.writeMeta({
           version: MODEL_VERSION,
           lastUpdated: runDateUtc,
         });
+        pendingWrite = undefined;
         writesCompleted = true;
         refreshOutcome = scheduledRefresh ? 'scheduled_recomputed_and_persisted' : 'computed_and_persisted';
         persistedSnapshotPreserved = false;
@@ -1154,7 +1161,12 @@ export async function getGhostRegimeToday(
       persist_rejected_reason: persistRejectedReason,
     });
   } catch (error) {
-    console.error('Error computing GhostRegime:', error);
+    console.error('Error computing GhostRegime:', pendingWrite ?? error);
+    if (pendingWrite && !latest) {
+      throw Object.assign(new Error('GHOSTREGIME_NOT_READY'), {
+        diagnostics: { stale_reason: pendingWrite },
+      });
+    }
 
     // R2: reuse first-attempt state only — do not call getHistoricalPrices again
     if (latest) {
@@ -1195,7 +1207,7 @@ export async function getGhostRegimeToday(
         );
       }
 
-      const errMsg = error instanceof Error ? error.message : 'FETCH_ERROR';
+      const errMsg = pendingWrite ?? (error instanceof Error ? error.message : 'FETCH_ERROR');
       return attachServeMetadata(
         {
           ...latest,
@@ -1212,7 +1224,9 @@ export async function getGhostRegimeToday(
           force,
           scheduled: scheduledRefresh,
           refresh_outcome: 'error_carry_forward_with_diagnostics',
-          persisted_snapshot_preserved: true,
+          persisted_snapshot_preserved: pendingWrite === 'LATEST_WRITE_UNCONFIRMED'
+            ? null
+            : !pendingWrite && !writesCompleted,
           stale_reason: errMsg,
           providerDiagnostics,
         }

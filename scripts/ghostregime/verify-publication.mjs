@@ -493,6 +493,32 @@ export function compareIdentities(expected, observed) {
   return 'match';
 }
 
+// The query is restricted to the expected day. An empty array can be propagation
+// lag. A second row or a different identity is a conflict, even on no-fetch runs.
+function checkHistory(result, expected) {
+  if (!result.ok) return result;
+  const rows = result.data;
+  if (Array.isArray(rows) && rows.length === 0) {
+    return { ok: false, retryable: true, reason: '/history missing expected session' };
+  }
+  const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
+  if (!isPlainObject(row) || row.date !== expected.date || 'error' in row || ('stale' in row && row.stale !== false) ||
+      compareIdentities(expected, {
+        date: row.date,
+        engineVersion: row.row_engine_version,
+        buildCommit: row.row_build_commit,
+        computedAt: row.row_computed_at_utc,
+      }) !== 'match') {
+    return {
+      ok: false,
+      retryable: false,
+      classification: OUTCOME.PERSIST_CLAIMED_VERIFICATION_FAILED,
+      reason: '/history requires exactly one valid matching persisted row',
+    };
+  }
+  return { ok: true };
+}
+
 /**
  * Classify paired /today and /health observations against expected.
  * Evaluate each endpoint vs expected first; transient expected-vs-older disagreement retries.
@@ -874,34 +900,43 @@ export async function verifyPublication(options) {
       );
 
       if (attemptClass === 'match') {
+        const url = new URL('history', options.todayUrl);
+        url.searchParams.set('startDate', expected.date);
+        url.searchParams.set('endDate', expected.date);
+        url.searchParams.set('cb', String(cb));
+        const history = checkHistory(
+          await readEndpoint(fetchImpl, url.href, 'history', deadline, now),
+          expected
+        );
+        const context = {
+          attempts, started, now, expected, observedTodayDate, observedHealthDate, freshnessStatus,
+        };
         if (now() > deadline) {
           return timeoutFailure({
+            ...context, deadline, lastReason: '/history exceeded verification deadline',
+          });
+        }
+        if (history.ok) {
+          return {
+            ok: true,
+            classification: successClassificationForRefreshOutcome(extracted.refreshOutcome),
+            reason: 'Public /today, /health and /history agree with expected persisted snapshot',
             attempts,
-            started,
-            now,
-            deadline,
-            expected,
+            elapsedMs: Math.max(0, now() - started),
+            expectedDate: expected.date,
             observedTodayDate,
             observedHealthDate,
             freshnessStatus,
-            lastReason: 'Matching response completed after verification deadline',
+            expected,
+          };
+        }
+        if (!history.retryable) {
+          return baseFailure({
+            ...context, classification: history.classification, reason: history.reason,
           });
         }
-        return {
-          ok: true,
-          classification: successClassificationForRefreshOutcome(extracted.refreshOutcome),
-          reason: 'Public /today and /health agree with expected persisted snapshot',
-          attempts,
-          elapsedMs: Math.max(0, now() - started),
-          expectedDate: expected.date,
-          observedTodayDate,
-          observedHealthDate,
-          freshnessStatus,
-          expected,
-        };
-      }
-
-      if (attemptClass === 'stale_previous') {
+        lastReason = history.reason;
+      } else if (attemptClass === 'stale_previous') {
         lastReason = `Observed previous or lagging snapshot (today=${observedTodayDate}, health=${observedHealthDate}); waiting for expected ${expected.date}`;
       } else {
         return baseFailure({
@@ -1016,7 +1051,7 @@ function appendCacheBust(url, cb) {
 /**
  * @param {(url: string, init?: RequestInit) => Promise<Response>} fetchImpl
  * @param {string} url
- * @param {'today'|'health'} label
+ * @param {'today'|'health'|'history'} label
  * @param {number} deadline
  * @param {() => number} now
  */

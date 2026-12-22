@@ -146,6 +146,7 @@ jobs:
           missing = [s for s in symbols if s in items(data.get("missing_core_symbols"))]
           reason = choice(data.get("stale_reason") or data.get("error"),
                           "TARGET_SESSION_INCOMPLETE INSUFFICIENT_HISTORY TARGET_SESSION_ALREADY_PERSISTED "
+                          "LATEST_WRITE_UNCONFIRMED HISTORY_APPEND_UNCONFIRMED METADATA_WRITE_UNCONFIRMED "
                           "ASOF_REGRESSION STORAGE_LATEST_READ_FAILED STORAGE_HISTORY_READ_FAILED "
                           "NO_ELIGIBLE_SESSION MARKET_DATA_UNAVAILABLE MISSING_TIEBREAK_INPUT "
                           "NO_PERSISTED_SNAPSHOT CALENDAR_UNSUPPORTED FUTURE_DATED_PERSISTED")
@@ -156,7 +157,7 @@ jobs:
               "- Target: " + day(sm.get("latest_eligible_session") or data.get("asof_date_attempted")),
               "- Attempt: " + choice(attempt, "scheduled force"),
               "- Outcome: " + choice(outcome, " ".join(scheduled_ok) +
-                  " scheduled_stale_carry_forward computed_not_persisted_debug stale_carry_forward_blob_unchanged"),
+                  " error_carry_forward_with_diagnostics scheduled_stale_carry_forward computed_not_persisted_debug stale_carry_forward_blob_unchanged"),
               "- Snapshot preserved: " + flag(sm.get("persisted_snapshot_preserved")),
           ]
           if failure:

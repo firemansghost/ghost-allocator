@@ -32,7 +32,7 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
 - **Actions** (identical for both slots):
   1. Guard: **fail** the run if seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset (`required_configuration_missing` — not a healthy skip)
   2. **Scheduled refresh** GhostRegime (`?refresh=scheduled` with cron secret) — serves persisted snapshot without market fetch when it already matches the eligible session; recomputes when the tip predates that session (including unchanged allocations); preserves last-known-good on incomplete/lagging provider data
-  3. **Bounded public publication verification** — poll `/api/ghostregime/today` and `/api/ghostregime/health` under a hard overall deadline of **120 seconds** (requests + body reads + sleeps included; abortable fetches). Require both endpoints to match the expected **persisted-row** identity (`date`, `row_engine_version`, `row_build_commit`, `row_computed_at_utc`). Serving-runtime `build_commit`/`engine_version` are not substitutes for row provenance. Does **not** retry the authenticated refresh.
+  3. **Bounded public verification** checks the persisted row's date, engine version, build commit and computation timestamp against `/today` and `/health`. Once both match, it requests `/api/ghostregime/history` with `startDate` and `endDate` set to that date. Exactly one matching row must be present, including on no-fetch runs. An empty list retries all three reads within the original 120 seconds, including requests, body reads and sleeps. Duplicate, stale, malformed or conflicting rows fail immediately. The verifier never repeats the authenticated refresh.
   4. (Optional) Send Slack notification on failure, including verification and configuration failures (selected fields only)
 
 **Scheduled refresh outcomes (M4):** Only supported attempt/outcome combinations may verify successfully: scheduled `scheduled_served_persisted_no_fetch` / `scheduled_recomputed_and_persisted` / `computed_and_persisted`, and manual force `computed_and_persisted`. Unsupported, missing, stale, error, or unpersisted outcomes fail closed.
@@ -211,7 +211,17 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/health
    - Seed file missing/empty or `GHOSTREGIME_CRON_SECRET` unset in GitHub Actions. This is an actionable failed run (not a quiet skip). Fix guard conditions and re-run.
 
 5. **Workflow failed: `persist_claimed_verification_failed`**
-   - Refresh reported a successful persist/serve outcome, but public `/today` and `/health` did not converge on that snapshot identity within 120 seconds (or disagreed / returned unexpected identity). Do **not** treat overall refresh HTTP success alone as proof of verified publication. Inspect step summary verification fields and public endpoints; do not blindly force-refresh.
+   - Refresh reported a successful persist/serve outcome, but public `/today`, `/health` and the single-session history query did not converge on that snapshot identity within 120 seconds (or disagreed / returned unexpected identity). Do **not** treat overall refresh HTTP success alone as proof of verified publication. Inspect step summary verification fields and public endpoints; do not blindly force-refresh.
+
+### Interrupted publication
+
+Latest, history and metadata are separate writes. A stale response can carry the previous row even after storage advanced. Check the failure code and `persisted_snapshot_preserved` before drawing conclusions.
+
+- `LATEST_WRITE_UNCONFIRMED` means the latest write may have reached storage. Preservation is unknown (`null`).
+- `HISTORY_APPEND_UNCONFIRMED` means latest was acknowledged and history is uncertain. Preservation is false.
+- `METADATA_WRITE_UNCONFIRMED` means the latest and history steps returned successfully. Preservation is false. Verify both public rows independently.
+
+Compare the target date and all three `row_*` identity fields on the public endpoints. Record discrepancies for operator review. Do not automatically force, backfill or rewrite history. Verification checks the requested session only. It cannot certify earlier sessions or the metadata write.
 
 ## Troubleshooting
 
@@ -305,8 +315,8 @@ Publication verification is separate from freshness WARN. A WARN age with a matc
 - **Provider order**: Yahoo Finance chart → Stooq `btcusd` (optional) → CoinGecko public (recent-only gap-fill).
 - **VAMS requirement unchanged**: `vams_min_observations_at_asof` = **400** at market as-of. Do not lower this gate.
 - **CoinGecko public**: Cannot bootstrap 400+ observations — public tier is capped to ~**360 calendar days** (`coingecko_public_lookback_limited` / `coingecko_public_lookback_exceeded` in `provider_diagnostics.btc_probe`). Not bootstrap-capable.
-- **Failed refresh**: Blob **latest is preserved** when `stale=true` or history is insufficient (`serve_metadata.persisted_snapshot_preserved: true`). This is intentional.
-- **Deploy before CI passes**: The daily GitHub workflow calls **Vercel Production** (`?force=1`). Code and env changes must be **deployed to Vercel Production** before the workflow will see the fix.
+- **Failed refresh**: Insufficient input history preserves latest before writes. For storage failures see **Interrupted publication**.
+- **Deploy before CI passes**: The daily GitHub workflow calls **Vercel Production** (`?refresh=scheduled` by default, `?force=1` only on explicit manual selection). Code and env changes must be **deployed to Vercel Production** before the workflow will see the fix.
 - **Slack**: `SLACK_WEBHOOK_URL` is optional; missing webhook does **not** cause refresh failure.
 
 ## Environment Variables

@@ -241,6 +241,7 @@ type ScriptedFetch = {
 function scriptedFetch(plan: {
   today: Array<Response | (() => Response)>;
   health: Array<Response | (() => Response)>;
+  history?: () => Response;
 }): ScriptedFetch {
   const calls: string[] = [];
   let todayIdx = 0;
@@ -270,6 +271,9 @@ function scriptedFetch(plan: {
       }
       if (init?.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
+      }
+      if (new URL(url).pathname.endsWith('/history')) {
+        return plan.history?.() ?? jsonResponse([refreshOk()]);
       }
       if (/ghostregime\/today/.test(url) || /\/today(\?|$)/.test(url)) {
         const item = plan.today[Math.min(todayIdx, plan.today.length - 1)];
@@ -308,6 +312,77 @@ const expectedIdentity: SnapshotIdentity = {
 };
 
 describe('workflowPublicationVerify', () => {
+  function historyCheck(history: () => Response, noFetch = false, clock = fakeClock()) {
+    const script = scriptedFetch({
+      today: [() => jsonResponse(todayOk())],
+      health: [() => jsonResponse(healthOk())],
+      history,
+    });
+    const result = verifyPublication({
+      refreshData: noFetch ? refreshOk({
+        data_source: 'persisted',
+        serve_metadata: {
+          refresh_outcome: 'scheduled_served_persisted_no_fetch',
+          persisted_snapshot_preserved: true,
+        },
+      }) : refreshOk(),
+      todayUrl: 'https://example.test/api/ghostregime/today?cb=initial',
+      healthUrl: 'https://example.test/api/ghostregime/health',
+      maxMs: 10_000,
+      intervalMs: 5_000,
+      deps: { fetchImpl: script.fetchImpl, sleep: clock.sleep, now: clock.now },
+    });
+    return { result, script };
+  }
+
+  for (const noFetch of [false, true]) {
+    it(`requires matching history within the shared deadline (no fetch = ${noFetch})`, async () => {
+      const { result, script } = historyCheck(() => jsonResponse([]), noFetch);
+      const outcome = await result;
+      assert.equal(outcome.ok, false);
+      assert.match(outcome.reason, /history/);
+      assert.equal(outcome.attempts, 2);
+      assert.equal(script.authHeaderSeen, false);
+      const reads = script.calls.map(url => new URL(url)).filter(u => u.pathname.endsWith('/history'));
+      assert.equal(reads.length, 2);
+      for (const u of reads) {
+        assert.equal(u.pathname, '/api/ghostregime/history');
+        assert.equal(u.searchParams.get('startDate'), expectedIdentity.date);
+        assert.equal(u.searchParams.get('endDate'), expectedIdentity.date);
+        assert.deepEqual([...u.searchParams.keys()].sort(), ['cb', 'endDate', 'startDate']);
+      }
+    });
+  }
+
+  it('rechecks all three reads when history catches up', async () => {
+    let count = 0;
+    const { result, script } = historyCheck(() => jsonResponse(++count === 1 ? [] : [refreshOk()]));
+    assert.equal((await result).ok, true);
+    assert.equal(script.calls.length, 6);
+  });
+
+  it('rejects malformed, duplicate, stale and conflicting history without retries', async () => {
+    const row = refreshOk();
+    for (const body of [{}, [null], [row, row], [{ ...row, stale: true }],
+      [{ ...row, date: '2026-11-30' }], [{ ...row, row_engine_version: 'ghostregime-v1.0.3' }],
+      [{ ...row, row_build_commit: row.build_commit }], [{ ...row, row_computed_at_utc: null }]]) {
+      const outcome = await historyCheck(() => jsonResponse(body)).result;
+      assert.equal(outcome.ok, false);
+      assert.equal(outcome.attempts, 1);
+      assert.match(outcome.reason, /history/);
+    }
+  });
+
+  it('cannot accept history arriving after the shared deadline', async () => {
+    const clock = fakeClock();
+    const outcome = await historyCheck(() => {
+      clock.advance(10_001);
+      return jsonResponse([refreshOk()]);
+    }, false, clock).result;
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.reason, /deadline/);
+  });
+
   it('1. immediate successful convergence', async () => {
     const script = scriptedFetch({
       today: [jsonResponse(todayOk())],
@@ -868,6 +943,7 @@ describe('workflowPublicationVerify', () => {
     let healthCalls = 0;
     const fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = async (url) => {
       if (/today/.test(url)) return jsonResponse(todayOk());
+      if (new URL(url).pathname.endsWith('/history')) return jsonResponse([refreshOk()]);
       healthCalls += 1;
       if (healthCalls === 1) throw new Error('transient health network failure');
       return jsonResponse(healthOk());

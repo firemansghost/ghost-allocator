@@ -103,8 +103,8 @@ export interface GhostRegimeServeMetadata {
     | 'market_data_unavailable_carry_forward'
     | 'replay_cutover'
     | 'error_carry_forward_with_diagnostics';
-  /** True when persisted blob was intentionally not replaced (stale path, debug, or validation skip). */
-  persisted_snapshot_preserved: boolean;
+  /** True when latest was untouched, false after a confirmed latest write, null if unconfirmed. */
+  persisted_snapshot_preserved: boolean | null;
   /** Set when a row was computed but failed persist gate (operators/debug). */
   persist_rejected_reason?: string;
   stale_reason?: string;
