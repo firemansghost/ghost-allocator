@@ -15,7 +15,6 @@
  * - Do not silently drop malformed rows before duplicate detection.
  */
 
-import { formatISO } from 'date-fns';
 import type { GhostRegimeRow, MarketDataPoint } from './types';
 import { MARKET_SYMBOLS, VAMS_MIN_OBSERVATIONS_AT_ASOF } from './config';
 import { getDataForSymbol, hasSufficientData, TR_21, TR_63 } from './dataWindows';
@@ -468,5 +467,5 @@ export function validateTargetSessionCompleteness(args: {
 }
 
 export function formatTargetSessionDate(date: Date): string {
-  return formatISO(date, { representation: 'date' });
+  return marketPointDateKey(date);
 }

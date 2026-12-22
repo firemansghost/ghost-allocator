@@ -62,6 +62,8 @@ import {
 import {
   filterMarketDataOnOrBeforeSession,
   persistedSnapshotIdentity,
+  formatTargetSessionDate,
+  marketPointDateKey,
   targetSessionInclusiveEnd,
   validateTargetSessionCompleteness,
   wouldSkipHistoryAppend,
@@ -79,10 +81,10 @@ function buildStaleObservationPayload(
   const base: Record<string, unknown> = {
     history_requirements: { ...GHOSTREGIME_HISTORY_REQUIREMENTS },
     provider_diagnostics: providerDiagnostics,
-    market_asof_date: asofDate ? formatISO(asofDate, { representation: 'date' }) : null,
+    market_asof_date: asofDate ? formatTargetSessionDate(asofDate) : null,
     fetch_window: {
-      start: formatISO(fetchStart, { representation: 'date' }),
-      end: formatISO(fetchEnd, { representation: 'date' }),
+      start: marketPointDateKey(fetchStart),
+      end: marketPointDateKey(fetchEnd),
     },
   };
   if (staleReason === 'INSUFFICIENT_HISTORY' || staleReason === 'MISSING_CORE_SERIES') {
@@ -192,8 +194,8 @@ export async function computeGhostRegime(
             input_sign: isInflationary ? 1 : -1,
             series_used: seriesUsed,
             window: TR_21,
-            start_date: formatISO(first.date, { representation: 'date' }),
-            end_date: formatISO(last.date, { representation: 'date' }),
+            start_date: marketPointDateKey(first.date),
+            end_date: marketPointDateKey(last.date),
             start_close: first.close,
             end_close: last.close,
             computed_from: 'close_to_close',
@@ -281,8 +283,8 @@ export async function computeGhostRegime(
 
   // Build row
   const row: GhostRegimeRow = {
-    date: formatISO(asofDate, { representation: 'date' }),
-    run_date_utc: runDateUtc ? formatISO(runDateUtc, { representation: 'date' }) : formatISO(new Date(), { representation: 'date' }),
+    date: formatTargetSessionDate(asofDate),
+    run_date_utc: marketPointDateKey(runDateUtc ?? new Date()),
     regime,
     risk_regime: riskRegime,
     risk_score: riskScore,
@@ -412,13 +414,13 @@ export async function getGhostRegimeToday(
   scheduledRefresh: boolean = false
 ): Promise<GhostRegimeRow> {
   const runDateUtc = new Date();
+  const runDateKey = marketPointDateKey(runDateUtc);
   const cutoverDate = CUTOVER_DATE_UTC;
 
   // Check if run date is before/at cutover - use replay
   if (isBefore(runDateUtc, cutoverDate) || runDateUtc.getTime() === cutoverDate.getTime()) {
     const replayHistory = loadReplayHistory();
-    const runDateStr = formatISO(runDateUtc, { representation: 'date' });
-    const todayRow = replayHistory.find((r) => r.date === runDateStr);
+    const todayRow = replayHistory.find((r) => r.date === runDateKey);
     if (todayRow) {
       return attachServeMetadata(todayRow, {
         runDateUtc,
@@ -458,7 +460,7 @@ export async function getGhostRegimeToday(
       return attachServeMetadata(
         {
           ...latest,
-          run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+          run_date_utc: runDateKey,
           data_source: 'persisted',
           engine_version: MODEL_VERSION,
           build_commit:
@@ -506,7 +508,7 @@ export async function getGhostRegimeToday(
         return attachServeMetadata(
           {
             ...latest,
-            run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+            run_date_utc: runDateKey,
             data_source: 'persisted',
             stale: true,
             stale_reason: staleReason,
@@ -542,7 +544,7 @@ export async function getGhostRegimeToday(
       return attachServeMetadata(
         {
           ...latest,
-          run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+          run_date_utc: runDateKey,
           data_source: 'persisted',
           engine_version: MODEL_VERSION,
           build_commit:
@@ -566,7 +568,7 @@ export async function getGhostRegimeToday(
         return attachServeMetadata(
           {
             ...latest,
-            run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+            run_date_utc: runDateKey,
             data_source: 'persisted',
             stale: true,
             stale_reason: 'NO_ELIGIBLE_SESSION',
@@ -649,7 +651,7 @@ export async function getGhostRegimeToday(
         return attachServeMetadata(
           {
             ...latest,
-            run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+            run_date_utc: runDateKey,
             stale: true,
             stale_reason: 'MARKET_DATA_UNAVAILABLE',
             missing_core_symbols: diagnostics.missingSymbols.length > 0 ? diagnostics.missingSymbols : coreSymbols,
@@ -713,7 +715,7 @@ export async function getGhostRegimeToday(
         return attachServeMetadata(
           {
             ...latest,
-            run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+            run_date_utc: runDateKey,
             stale: true,
             stale_reason: staleReason,
             missing_core_symbols: diagnostics.missingSymbols,
@@ -751,7 +753,7 @@ export async function getGhostRegimeToday(
         diagnostics?: Record<string, unknown>;
       };
       notReadyError.diagnostics = {
-        asof_date_attempted: asofDate ? formatISO(asofDate, { representation: 'date' }) : null,
+        asof_date_attempted: asofDate ? formatTargetSessionDate(asofDate) : null,
         missing_core_symbols: diagnostics.missingSymbols,
         core_symbol_status: diagnostics.status,
         ...buildStaleObservationPayload(
@@ -795,7 +797,7 @@ export async function getGhostRegimeToday(
           return attachServeMetadata(
             {
               ...latest,
-              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              run_date_utc: runDateKey,
               stale: true,
               stale_reason: staleReason,
               missing_core_symbols:
@@ -879,15 +881,13 @@ export async function getGhostRegimeToday(
       if (isRowOutdated(latest)) {
         // Row is outdated - will recompute below
       } else {
-        const latestDate = parseISO(latest.date);
-        const asofDateStr = formatISO(asofDate, { representation: 'date' });
-        const latestStr = formatISO(latestDate, { representation: 'date' });
+        const asofDateStr = formatTargetSessionDate(asofDate);
         
-        if (latestStr === asofDateStr && !latest.stale) {
+        if (latest.date === asofDateStr && !latest.stale) {
           return attachServeMetadata(
             {
               ...latest,
-              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              run_date_utc: runDateKey,
               core_proxy_used: diagnostics.proxies,
               data_source: 'persisted',
               engine_version: MODEL_VERSION,
@@ -919,7 +919,7 @@ export async function getGhostRegimeToday(
 
     // Prior unique persisted trading snapshot (not blindly latest.regime).
     // History lookup is compute-path only — ordinary public GET never reaches here.
-    const asofDateStr = formatISO(asofDate, { representation: 'date' });
+    const asofDateStr = formatTargetSessionDate(asofDate);
     let history: GhostRegimeRow[];
     if (scheduledRefresh && !includeDebug && !force) {
       const histRead = await storage.readHistoryStrict();
@@ -928,7 +928,7 @@ export async function getGhostRegimeToday(
           return attachServeMetadata(
             {
               ...latest,
-              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              run_date_utc: runDateKey,
               stale: true,
               stale_reason: 'STORAGE_HISTORY_READ_FAILED',
               data_source: 'persisted',
@@ -993,7 +993,7 @@ export async function getGhostRegimeToday(
           return attachServeMetadata(
             {
               ...latest,
-              run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+              run_date_utc: runDateKey,
               stale: true,
               stale_reason: 'MISSING_TIEBREAK_INPUT',
               missing_core_symbols: ['PDBC'], // PDBC needed for tie-break
@@ -1199,7 +1199,7 @@ export async function getGhostRegimeToday(
       return attachServeMetadata(
         {
           ...latest,
-          run_date_utc: formatISO(runDateUtc, { representation: 'date' }),
+          run_date_utc: runDateKey,
           stale: true,
           stale_reason: errMsg,
           missing_core_symbols: diagnostics?.missingSymbols || [],
