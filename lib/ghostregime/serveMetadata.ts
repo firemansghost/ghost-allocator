@@ -127,7 +127,7 @@ export function buildServeMetadata(input: {
   force: boolean;
   scheduled?: boolean;
   refresh_outcome: GhostRegimeServeMetadata['refresh_outcome'];
-  persisted_snapshot_preserved: boolean;
+  persisted_snapshot_preserved: boolean | null;
   stale_reason?: string;
   providerDiagnostics?: ProviderDiagnostics;
   persist_rejected_reason?: string;
@@ -180,7 +180,7 @@ export function attachServeMetadata(
     force: boolean;
     scheduled?: boolean;
     refresh_outcome: GhostRegimeServeMetadata['refresh_outcome'];
-    persisted_snapshot_preserved: boolean;
+    persisted_snapshot_preserved: boolean | null;
     stale_reason?: string;
     providerDiagnostics?: ProviderDiagnostics;
     persist_rejected_reason?: string;

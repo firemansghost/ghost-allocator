@@ -219,6 +219,57 @@ describe('scheduled publication integrity (engine)', () => {
     defaultMarketDataProvider.getHistoricalPrices = originalGetHistoricalPrices;
   });
 
+  for (const [method, reason, preserved] of [
+    ['writeLatest', 'LATEST_WRITE_UNCONFIRMED', null],
+    ['appendToHistory', 'HISTORY_APPEND_UNCONFIRMED', false],
+    ['writeMeta', 'METADATA_WRITE_UNCONFIRMED', false],
+  ] as const) {
+    it(`reports the last confirmed write when ${method} throws without retry or repair`, async t => {
+      const { LocalFileAdapter } = await import('../persistence');
+      const { getGhostRegimeToday } = await import('../engine');
+      writeFileSync(HISTORY_PATH, JSON.stringify(baseRow(PRIOR)) + '\n');
+      let fetches = 0;
+      defaultMarketDataProvider.getHistoricalPrices = async () => {
+        fetches++;
+        return fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
+      };
+      const fault = t.mock.method(LocalFileAdapter.prototype, method, async () => {
+        throw new Error('private adapter detail');
+      });
+      const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
+        getGhostRegimeToday(false, false, true)
+      );
+      assert.equal(fetches, 1);
+      assert.equal(fault.mock.callCount(), 1);
+      assert.equal(row.stale, true);
+      assert.equal(row.stale_reason, reason);
+      assert.equal(row.serve_metadata?.refresh_outcome, 'error_carry_forward_with_diagnostics');
+      assert.strictEqual(row.serve_metadata?.persisted_snapshot_preserved, preserved);
+      assert.ok(!JSON.stringify(row).includes('private adapter detail'));
+      assert.equal(readLatest()?.date, method === 'writeLatest' ? PRIOR : TARGET);
+      assert.deepEqual(readHistory().map(r => r.date),
+        method === 'writeMeta' ? [PRIOR, TARGET] : [PRIOR]);
+    });
+  }
+
+  it('reports a cold-start history failure without inventing a prior snapshot', async t => {
+    const { LocalFileAdapter } = await import('../persistence');
+    const { getGhostRegimeToday } = await import('../engine');
+    unlinkSync(LATEST_PATH);
+    defaultMarketDataProvider.getHistoricalPrices = async () => fullMandatoryAt(TARGET);
+    t.mock.method(LocalFileAdapter.prototype, 'appendToHistory', async () => {
+      throw new Error('private adapter detail');
+    });
+    await assert.rejects(
+      withFrozenNow(RUN_AFTER_MONDAY, () => getGhostRegimeToday(false, false, true)),
+      (err: Error & { diagnostics?: Record<string, unknown> }) =>
+        err.message === 'GHOSTREGIME_NOT_READY' &&
+        err.diagnostics?.stale_reason === 'HISTORY_APPEND_UNCONFIRMED'
+    );
+    assert.equal(readLatest()?.date, TARGET);
+    assert.equal(readHistory().length, 0);
+  });
+
   it('shadow rejection cannot change scheduled writes, output, allocations or fetch count', async t => {
     const old = process.env.GHOSTREGIME_WINDOW_SHADOW;
     const logs: string[] = [];
