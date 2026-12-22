@@ -9,6 +9,7 @@ import { MARKET_SYMBOLS } from '../config';
 import {
   TARGET_SESSION_MANDATORY_SYMBOLS,
   filterMarketDataOnOrBeforeSession,
+  formatTargetSessionDate,
   hasObservationOnSession,
   marketPointDateKey,
   resolveTargetSessionObservation,
@@ -16,6 +17,22 @@ import {
   validateTargetSessionCompleteness,
 } from '../targetSession';
 import { calculateTR, getDataForSymbol } from '../dataWindows';
+
+it('keeps both UTC session boundaries on the same key across host timezones', () => {
+  const original = process.env.TZ;
+  try {
+    for (const zone of ['America/Chicago', 'Asia/Tokyo', 'Pacific/Kiritimati']) {
+      process.env.TZ = zone;
+      for (const key of ['2026-03-09', '2026-11-02', '2026-12-31']) {
+        assert.equal(formatTargetSessionDate(new Date(key + 'T00:00:00Z')), key, zone);
+        assert.equal(formatTargetSessionDate(targetSessionInclusiveEnd(key)), key, zone);
+      }
+    }
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});
 
 function point(symbol: string, isoInstant: string, close = 100): MarketDataPoint {
   return {

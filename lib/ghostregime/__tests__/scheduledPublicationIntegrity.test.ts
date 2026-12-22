@@ -297,6 +297,9 @@ describe('scheduled publication integrity (engine)', () => {
 
     assert.strictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
     assert.strictEqual(row.date, TARGET);
+    assert.strictEqual(row.run_date_utc, '2026-06-16');
+    assert.strictEqual(row.serve_metadata?.run_date_utc, '2026-06-16');
+    assert.strictEqual(row.serve_metadata?.market_snapshot_lag_days, 1);
     assert.ok(row.stale !== true);
     const latest = readLatest();
     const history = readHistory();
