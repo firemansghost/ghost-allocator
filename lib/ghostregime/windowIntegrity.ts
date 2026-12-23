@@ -105,3 +105,28 @@ export function inspectCalculationWindows(marketData: MarketDataPoint[], target:
   }
   return result();
 }
+
+/** Scheduled only, after the target check. Warnings (including unverified VIX) are advisory.
+ * Keep the inspector's own baseline validation so both callers share the same contract.
+ */
+export function scheduledWindowFailure(rows: MarketDataPoint[], target: string) {
+  if (process.env.GHOSTREGIME_ENFORCE_WINDOWS !== 'true') return null;
+  try {
+    const { errors } = inspectCalculationWindows(rows, target);
+    if (!errors.length) return null;
+    // Only fixed detector labels and session keys. Never include prices or exception text.
+    const first = errors[0];
+    const unavailable = first.reason === 'calendar_exhausted' || first.reason === 'invalid_target';
+    const affected = [...new Set(errors.map(e => e.symbol))];
+    return {
+      reason: unavailable ? 'CALCULATION_WINDOW_UNVERIFIED' : 'CALCULATION_WINDOW_INVALID',
+      detail: [
+        `window_error=${first.reason}`,
+        `affected=${affected.join(',')}`,
+        first.day && `window_day=${first.day}`,
+      ].filter(Boolean).join('; '),
+    };
+  } catch {
+    return { reason: 'CALCULATION_WINDOW_UNVERIFIED', detail: 'window_error=inspection_failed' };
+  }
+}

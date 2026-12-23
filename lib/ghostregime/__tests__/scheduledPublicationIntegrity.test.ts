@@ -15,9 +15,13 @@ import {
   rmdirSync,
 } from 'fs';
 import { join } from 'path';
+import { addCalendarDaysIso, isUsEquityTradingSession } from '../usEquityCalendar';
+import { scheduledWindowFailure } from '../windowIntegrity';
+import { chronologicalReturns } from '../dataWindows';
 import type { GhostRegimeRow, MarketDataPoint } from '../types';
 import { MARKET_SYMBOLS, MODEL_VERSION } from '../config';
 import { TARGET_SESSION_MANDATORY_SYMBOLS, marketPointDateKey } from '../targetSession';
+import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from '../marketstackEod';
 import { defaultMarketDataProvider } from '../marketData';
 
 const GHOSTREGIME_DIR = '.ghostregime';
@@ -217,6 +221,145 @@ describe('scheduled publication integrity (engine)', () => {
 
   afterEach(() => {
     defaultMarketDataProvider.getHistoricalPrices = originalGetHistoricalPrices;
+  });
+
+  describe('scheduled calculation-window protection', () => {
+    const flag = 'GHOSTREGIME_ENFORCE_WINDOWS';
+    let saved: string | undefined;
+    beforeEach(() => {
+      saved = process.env[flag];
+      process.env[flag] = 'true';
+    });
+    afterEach(() => {
+      if (saved === undefined) delete process.env[flag];
+      else process.env[flag] = saved;
+    });
+
+    // Monday after a full weekend. Include market holidays and early closes in the lookback.
+    const days = Array.from({ length: 620 }, (_, i) => addCalendarDaysIso(TARGET, i - 619));
+    const sessions = days.filter(isUsEquityTradingSession);
+    function panel(omit: (symbol: string, day: string) => boolean = () => false) {
+      return TARGET_SESSION_MANDATORY_SYMBOLS.flatMap(symbol => {
+        const dates = symbol === 'BTC-USD' ? days : sessions;
+        const points = dates.slice(-410).map((day, i) =>
+          point(symbol, day + 'T14:30:00.000Z', 100 + i / 10 + Math.sin(i))
+        );
+        return chronologicalReturns(points.filter(p => !omit(symbol, marketPointDateKey(p.date))));
+      });
+    }
+
+    async function run(rows: MarketDataPoint[]) {
+      const { getGhostRegimeToday } = await import('../engine');
+      let calls = 0;
+      defaultMarketDataProvider.getHistoricalPrices = async () => { calls++; return rows; };
+      try {
+        return await withFrozenNow(RUN_AFTER_MONDAY, () => getGhostRegimeToday(false, false, true));
+      } finally {
+        assert.equal(calls, 1);
+      }
+    }
+
+    for (const [label, symbols, day] of [
+      ['all eight ETFs', [...MARKETSTACK_ETF_FALLBACK_SYMBOLS], PRIOR],
+      ['one ratio leg', ['HYG'], sessions.at(-63)!],
+      ['momentum endpoint', ['GLD'], sessions.at(-252)!],
+      ['Sunday BTC close', ['BTC-USD'], '2026-06-14'],
+      ['commodity series', ['PDBC'], PRIOR],
+    ] as const) {
+      it(`preserves stored bytes with a gap in ${label}`, async () => {
+        writeFileSync(HISTORY_PATH, JSON.stringify(baseRow(PRIOR)) + '\n');
+        const initial = captureLocalState();
+        const affected = new Set<string>(symbols);
+        const row = await run(panel((s, d) => affected.has(s) && d === day));
+        assert.equal(row.stale_reason, 'CALCULATION_WINDOW_INVALID');
+        assert.equal(row.serve_metadata?.refresh_outcome, 'scheduled_stale_carry_forward');
+        assert.equal(row.serve_metadata?.persisted_snapshot_preserved, true);
+        assert.equal(row.date, PRIOR);
+        assert.ok(row.stale_detail?.includes(day));
+        assert.ok(row.stale_detail?.includes(symbols[0]));
+        assert.deepStrictEqual(captureLocalState(), initial);
+      });
+    }
+
+    it('rejects a corrupt recent return even when all dates are present', async () => {
+      const rows = panel();
+      rows.find(p => p.symbol === 'SPY' && marketPointDateKey(p.date) === PRIOR)!.returns = 0.9;
+      const initial = captureLocalState();
+      const row = await run(rows);
+      assert.equal(row.stale_reason, 'CALCULATION_WINDOW_INVALID');
+      assert.match(row.stale_detail ?? '', /return_mismatch/);
+      assert.deepStrictEqual(captureLocalState(), initial);
+    });
+
+    it('does not fabricate a cold-start snapshot on a gap', async () => {
+      unlinkSync(LATEST_PATH);
+      const initial = captureLocalState();
+      await assert.rejects(run(panel((s, d) => s === 'TLT' && d === PRIOR)),
+        (err: Error & { diagnostics?: Record<string, unknown> }) =>
+          err.message === 'GHOSTREGIME_NOT_READY' &&
+          err.diagnostics?.stale_reason === 'CALCULATION_WINDOW_INVALID'
+      );
+      assert.deepStrictEqual(captureLocalState(), initial);
+    });
+
+    it('checks mapped DBC sessions and preserves proxy diagnostics', async t => {
+      t.mock.method(defaultMarketDataProvider, 'getDiagnostics', () => ({
+        resolvedIds: {}, errors: {}, proxies: { PDBC: 'DBC' },
+      }));
+      const row = await run(panel((s, d) => s === 'PDBC' && d === PRIOR));
+      assert.equal(row.stale_reason, 'CALCULATION_WINDOW_INVALID');
+      assert.equal(row.core_proxy_used?.PDBC, 'DBC');
+    });
+
+    it('fails closed on inspector exceptions without exposing their text', () => {
+      const rows = new Proxy([] as MarketDataPoint[], {
+        get() { throw new Error('private detail'); },
+      });
+      assert.deepStrictEqual(scheduledWindowFailure(rows, TARGET), {
+        reason: 'CALCULATION_WINDOW_UNVERIFIED', detail: 'window_error=inspection_failed',
+      });
+    });
+
+    it('preserves target failure precedence', async () => {
+      const row = await run(panel((s, d) => s === 'HYG' && (d === TARGET || d === PRIOR)));
+      assert.equal(row.stale_reason, 'TARGET_SESSION_INCOMPLETE');
+    });
+
+    it('publishes identical clean output and bytes with protection on or absent', async () => {
+      const initial = captureLocalState();
+      delete process.env[flag];
+      const original = await run(panel());
+      const published = captureLocalState();
+      restoreLocalState(initial);
+      process.env[flag] = 'true';
+      const checked = await run(panel());
+      assert.equal(checked.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+      assert.deepStrictEqual(checked, original);
+      assert.deepStrictEqual(captureLocalState(), published);
+    });
+
+    it('allows an older gap with sufficient depth and ignores a later bar', async () => {
+      const rows = panel((s, d) => s === 'SPY' && d === sessions.at(-253));
+      rows.push(point('SPY', '2026-06-16T00:00:00Z', 80));
+      assert.equal((await run(rows)).serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    });
+
+    it('retains the 400-observation minimum despite an intact active window', async () => {
+      const row = await run(panel((s, d) => s === 'GLD' && d < sessions.at(-399)!));
+      assert.equal(row.stale_reason, 'INSUFFICIENT_HISTORY');
+      assert.equal(readLatest()?.date, PRIOR);
+    });
+
+    it('requires literal opt-in to change the scheduled decision', async () => {
+      const initial = captureLocalState();
+      for (const value of [undefined, 'false', '1', 'TRUE']) {
+        if (value === undefined) delete process.env[flag];
+        else process.env[flag] = value;
+        const row = await run(panel((s, d) => s === 'SPY' && d === PRIOR));
+        assert.equal(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+        restoreLocalState(initial);
+      }
+    });
   });
 
   for (const [method, reason, preserved] of [

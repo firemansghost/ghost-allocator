@@ -505,6 +505,30 @@ curl https://ghost-allocator.vercel.app/api/ghostregime/today
 
 
 
+## Optional scheduled calculation-window protection
+
+Off by default. Only the literal server value `GHOSTREGIME_ENFORCE_WINDOWS=true`
+enforces these checks. Keep unset pending separate operational approval.
+Shadow logging is independent. Neither switch enables the other.
+
+After the existing scheduled target check passes, inspect the same fetched
+panel through the target before computing or writing. Require the latest
+252 equity sessions for SPY and GLD, 252 UTC days for BTC and 63 matching
+returns from 64 closes for each. Preserve the 400-observation minimum.
+Check the other required ETFs over 63 sessions, including DBC mapped to
+PDBC, and align all three ratio pairs. No retries or provider changes.
+
+- `CALCULATION_WINDOW_INVALID` indicates a rejected window. Inspect
+  `stale_detail` for the first reason, affected series and date when known.
+- `CALCULATION_WINDOW_UNVERIFIED` indicates a calendar or inspection failure.
+- Either failure preserves the saved snapshot and skips all writes.
+  Without a prior snapshot the engine reports `GHOSTREGIME_NOT_READY`.
+  A persistent missing session can prevent publication across multiple runs.
+- Older gaps with sufficient depth, zero volatility and the lack of an
+  independent VIX calendar remain advisory. A pass cannot certify VIX
+  continuity. Review those limits before activation. To disable, remove
+  the enforcement setting on the next approved deployment.
+
 ## Optional scheduled window shadow
 
 Disabled unless the server environment value `GHOSTREGIME_WINDOW_SHADOW`
