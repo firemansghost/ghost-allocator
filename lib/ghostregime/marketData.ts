@@ -8,7 +8,7 @@
 import { calculateReturn, chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
-import { isValidObservationDate, resolveTargetSessionObservation } from './targetSession';
+import { isValidObservationDate, marketPointDateKey, resolveTargetSessionObservation } from './targetSession';
 import {
   fetchMarketstackEod,
   formatMarketstackFailureHint,
@@ -995,8 +995,15 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
               this.diagnostics.errors[symbol] = formatStooqFailureHint(result.debug);
             }
           }
+          // Keep malformed dates visible to validation. A later session is never
+          // evidence for the scheduled panel, even when fallback returned it.
+          if (scheduledTarget && isMarketstackEtfFallbackSymbol(symbol)) {
+            symbolData = symbolData.filter(row =>
+              !isValidObservationDate(row.date) || marketPointDateKey(row.date) <= scheduledTarget
+            );
+          }
           if (selectedIssue) {
-            // Preserve observed counts and dates for the engine's fail-closed target
+            // Preserve eligible observations for the engine's fail-closed target
             // check. Never report an incomplete panel as a successful recovery.
             const reason = `target_${selectedIssue}`;
             this.diagnostics.errors[symbol] = `${symbol}: ${reason} for ${scheduledTarget}`;

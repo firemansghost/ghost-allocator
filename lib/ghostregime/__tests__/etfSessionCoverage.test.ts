@@ -39,7 +39,7 @@ function providers(t: TestContext, csvDays: string[], yahooDays: string[]) {
 it('uses one whole Yahoo series when nonempty Stooq skipped the target', async t => {
   const { provider, hosts } = providers(t, [prior, later], [prior, target, later]);
   const rows = await provider.getHistoricalPrices(['SPY'], start, end, target);
-  assert.deepEqual(rows.map(r => marketPointDateKey(r.date)), [prior, target, later]);
+  assert.deepEqual(rows.map(r => marketPointDateKey(r.date)), [prior, target]);
   assert.ok(rows.every(r => r.close === 10));
   assert.equal(provider.getDiagnostics().resolvedIds.SPY, 'yahoo:SPY');
   assert.equal(provider.getDiagnostics().errors.SPY, undefined);
@@ -59,7 +59,7 @@ for (const days of [[prior], [prior, later], [target, target]]) {
     }
     assert.equal(hosts.length, 2 * symbols.length);
     assert.ok(hosts.every(h => h.includes('stooq') || h.includes('yahoo')));
-    assert.equal(rows.length, symbols.length * days.length);
+    assert.equal(rows.length, symbols.length * days.filter(d => d <= target).length);
     const gate = validateTargetSessionCompleteness({
       marketData: rows, targetSessionDate: target, latestPersistedDate: prior,
     });
