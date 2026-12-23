@@ -5,6 +5,8 @@
  * AlphaVantage (PDBC with DBC/Stooq fallback)
  */
 
+import { isIsoCalendarDate } from './usEquityCalendar';
+import { isValidRequiredPrice } from './targetSession';
 import { calculateReturn, chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
@@ -327,41 +329,36 @@ async function fetchCboeVix(
       throw new Error('CBOE CSV has insufficient lines');
     }
 
-    // Find header row and determine column indices
-    const headerLine = lines[0].toLowerCase();
-    const dateColIndex = headerLine.split(',').findIndex((col) => col.includes('date'));
-    const closeColIndex = headerLine.split(',').findIndex((col) => col.includes('close'));
-
-    if (dateColIndex === -1 || closeColIndex === -1) {
-      throw new Error('CBOE CSV missing required columns (Date, Close)');
+    const headers = lines[0].split(',').map(col => col.trim().toLowerCase());
+    const dateIndex = headers.indexOf('date');
+    const closeIndex = headers.indexOf('close');
+    if (dateIndex < 0 || closeIndex < 0 ||
+        headers.lastIndexOf('date') !== dateIndex || headers.lastIndexOf('close') !== closeIndex) {
+      return { data: [], error: 'CBOE VIX invalid structure' };
     }
 
     const data: MarketDataPoint[] = [];
-
-    // Parse data rows (skip header)
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-
+    for (const line of lines.slice(1)) {
+      if (!line.trim()) continue;
       const columns = line.split(',');
-      if (columns.length <= Math.max(dateColIndex, closeColIndex)) continue;
+      if (columns.length !== headers.length) {
+        return { data: [], error: 'CBOE VIX invalid structure' };
+      }
 
-      // Parse date (format: MM/DD/YYYY)
-      const dateStr = columns[dateColIndex].trim();
-      const [month, day, year] = dateStr.split('/');
-      if (!month || !day || !year) continue;
-
-      const date = new Date(parseInt(year), parseInt(month) - 1, parseInt(day));
-      if (isNaN(date.getTime())) continue;
-
-      // Filter by date range
+      // A CSV session is a civil date. Never interpret it in the server's local zone.
+      const parts = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(columns[dateIndex].trim());
+      if (!parts) return { data: [], error: 'CBOE VIX invalid date' };
+      const day = `${parts[3]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+      if (!isIsoCalendarDate(day)) return { data: [], error: 'CBOE VIX invalid date' };
+      const date = new Date(day + 'T00:00:00.000Z');
       if (date < startDate || date > endDate) continue;
 
-      // Parse close price
-      const closeStr = columns[closeColIndex].trim();
-      const close = parseFloat(closeStr);
-      if (isNaN(close)) continue;
-
+      // Dropping only the malformed row could conceal a duplicate target.
+      const token = columns[closeIndex].trim();
+      const close = Number(token);
+      if (!/^\d+(?:\.\d+)?$/.test(token) || !isValidRequiredPrice(close)) {
+        return { data: [], error: 'CBOE VIX invalid close' };
+      }
       data.push({ symbol: MARKET_SYMBOLS.VIX, date, close });
     }
 

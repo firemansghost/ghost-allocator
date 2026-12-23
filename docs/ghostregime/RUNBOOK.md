@@ -302,7 +302,9 @@ Publication verification is separate from freshness WARN. A WARN age with a matc
 - **Fallback**: System automatically uses DBC (Stooq) as proxy
 
 **CBOE VIX**:
-- **CSV format change**: Rare, but check if column names changed
+- Treat M/D/YYYY or MM/DD/YYYY as UTC session dates. Require unique Date and Close headers and an unquoted, fixed-width column layout.
+- The parser rejects the batch on an ambiguous structure or an impossible or malformed date because the row cannot be safely scoped. Valid dated rows outside the requested interval skip price validation. Inside the interval require a finite positive decimal close. A malformed close rejects the batch even if a valid target row exists.
+- Check the VIX provider diagnostic for `CBOE VIX invalid structure`, `CBOE VIX invalid date` or `CBOE VIX invalid close`. Valid duplicates stay visible to session validation. Parsing does not establish historical session completeness.
 - **Network timeout**: Retry usually works
 
 **Stooq**:
