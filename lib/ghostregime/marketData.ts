@@ -59,7 +59,8 @@ export interface MarketDataProvider {
   getHistoricalPrices(
     symbols: string[],
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    scheduledTarget?: string
   ): Promise<MarketDataPoint[]>;
   getLatestPrice(symbol: string): Promise<MarketDataPoint | null>;
 }
@@ -115,6 +116,7 @@ function buildStooqCsvUrl(
 
 export type StooqFetchOutcome =
   | 'csv_ok'
+  | 'after_target_only'
   | 'invalid_etf_observation'
   | 'stooq_apikey_gate'
   | 'stooq_browser_challenge'
@@ -153,6 +155,8 @@ function emptyStooqDebug(
 export function formatStooqFailureHint(debug: StooqFetchDebug): string {
   const p = debug.body_preview.replace(/\s+/g, ' ').trim().slice(0, 200);
   switch (debug.outcome) {
+    case 'after_target_only':
+      return 'Stooq observations are after the scheduled target.';
     case 'invalid_etf_observation':
       return 'Stooq ETF observation rejected. No fallback attempted.';
     case 'stooq_apikey_gate':
@@ -186,7 +190,8 @@ async function fetchStooqData(
   symbol: string,
   stooqId: string,
   startDate: Date,
-  endDate: Date
+  endDate: Date,
+  scheduledTarget?: string
 ): Promise<{ data: MarketDataPoint[]; resolvedId: string; debug: StooqFetchDebug }> {
   const startStr = startDate.toISOString().split('T')[0].replace(/-/g, '');
   const endStr = endDate.toISOString().split('T')[0].replace(/-/g, '');
@@ -260,11 +265,17 @@ async function fetchStooqData(
 
     const data: MarketDataPoint[] = [];
     const etf = isMarketstackEtfFallbackSymbol(symbol);
+    let excludedLater = false;
     const width = firstLine.split(',').length;
     for (let i = 1; i < lines.length; i++) {
       if (!lines[i].trim()) continue;
       const parts = lines[i].split(',');
       const dateStr = parts[0].trim();
+      if (etf && scheduledTarget && parts.length === width &&
+          isIsoCalendarDate(dateStr) && dateStr > scheduledTarget) {
+        excludedLater = true;
+        continue;
+      }
       const token = parts[4]?.trim() ?? '';
       const close = etf ? Number(token) : parseFloat(token);
       // Never drop a malformed peer of a valid session or reclassify it as an outage.
@@ -284,7 +295,9 @@ async function fetchStooqData(
       return {
         data: [],
         resolvedId: stooqId,
-        debug: emptyStooqDebug(displayUrl, response.status, contentType, preview, 'zero_parsed_rows'),
+        debug: excludedLater
+          ? emptyStooqDebug(displayUrl, response.status, contentType, '', 'after_target_only')
+          : emptyStooqDebug(displayUrl, response.status, contentType, preview, 'zero_parsed_rows'),
       };
     }
 
@@ -805,7 +818,8 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
   async getHistoricalPrices(
     symbols: string[],
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    scheduledTarget?: string
   ): Promise<MarketDataPoint[]> {
     this.clearDiagnostics();
     const allData: MarketDataPoint[] = [];
@@ -875,15 +889,15 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
             this.diagnostics.errors[symbol] = btc.error;
           }
         } else {
-          const result = await fetchStooqData(symbol, stooqId, startDate, endDate);
+          const result = await fetchStooqData(symbol, stooqId, startDate, endDate, scheduledTarget);
           if (result.debug.outcome !== 'csv_ok') {
             if (!this.diagnostics.stooq_probe) this.diagnostics.stooq_probe = {};
             this.diagnostics.stooq_probe[symbol] = result.debug;
-            if (result.debug.outcome === 'invalid_etf_observation') {
+            if (result.debug.outcome === 'invalid_etf_observation' || result.debug.outcome === 'after_target_only') {
               this.diagnostics.resolvedIds[symbol] = result.resolvedId;
               this.diagnostics.errors[symbol] = formatStooqFailureHint(result.debug);
               this.diagnostics.feed_routing ??= {};
-              this.diagnostics.feed_routing[symbol] = 'Stooq (invalid_etf_observation)';
+              this.diagnostics.feed_routing[symbol] = `Stooq (${result.debug.outcome})`;
               continue;
             }
           }
@@ -898,7 +912,7 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
             this.diagnostics.feed_routing ??= {};
             const stooqPart = `Stooq (${result.debug.outcome})`;
 
-            const yahoo = await fetchYahooChart(symbol, symbol, startDate, endDate);
+            const yahoo = await fetchYahooChart(symbol, symbol, startDate, endDate, scheduledTarget);
             this.diagnostics.yahoo_probe ??= {};
             this.diagnostics.yahoo_probe[symbol] = {
               request_url_display: yahoo.debug.request_url_display,
@@ -907,10 +921,10 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
               body_preview: yahoo.debug.body_preview,
               rows_parsed: yahoo.debug.rows_parsed,
             };
-            if (yahoo.debug.outcome === 'invalid_etf_observation') {
+            if (yahoo.debug.outcome === 'invalid_etf_observation' || yahoo.debug.outcome === 'after_target_only') {
               this.diagnostics.resolvedIds[symbol] = `yahoo:${symbol}`;
               this.diagnostics.errors[symbol] = formatYahooFailureHint(yahoo.debug);
-              this.diagnostics.feed_routing[symbol] = `${stooqPart} → Yahoo (invalid_etf_observation)`;
+              this.diagnostics.feed_routing[symbol] = `${stooqPart} → Yahoo (${yahoo.debug.outcome})`;
               continue;
             }
 

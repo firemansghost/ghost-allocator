@@ -3,7 +3,7 @@
  */
 
 import { isMarketstackEtfFallbackSymbol } from './marketstackEod';
-import { isValidRequiredPrice } from './targetSession';
+import { isValidRequiredPrice, marketPointDateKey } from './targetSession';
 import { chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
@@ -13,6 +13,7 @@ const MAX_SESSION_SECONDS = Date.parse('9999-12-31T23:59:59Z') / 1000;
 
 export type YahooChartOutcome =
   | 'chart_ok'
+  | 'after_target_only'
   | 'invalid_etf_observation'
   | 'http_not_ok'
   | 'malformed_json'
@@ -45,6 +46,8 @@ export function buildYahooChartUrl(
 export function formatYahooFailureHint(debug: YahooChartDebug): string {
   const p = (debug.body_preview || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   switch (debug.outcome) {
+    case 'after_target_only':
+      return 'Yahoo observations are after the scheduled target.';
     case 'invalid_etf_observation':
       return 'Yahoo ETF observation rejected. No paid fallback attempted.';
     case 'http_not_ok':
@@ -71,7 +74,8 @@ export function parseYahooChartBody(
   symbol: string,
   json: unknown,
   startDate: Date,
-  endDate: Date
+  endDate: Date,
+  scheduledTarget?: string
 ): { data: MarketDataPoint[]; outcome: YahooChartOutcome } {
   const root = json as {
     chart?: {
@@ -107,6 +111,7 @@ export function parseYahooChartBody(
   const endMs = endDate.getTime();
   const rows: MarketDataPoint[] = [];
 
+  let excludedLater = false;
   const len = Math.min(timestamps.length, closes.length);
   for (let i = 0; i < len; i++) {
     const ts = timestamps[i];
@@ -118,8 +123,11 @@ export function parseYahooChartBody(
 
     const date = new Date(ts * 1000);
     const t = date.getTime();
+    if (etf && scheduledTarget && marketPointDateKey(date) > scheduledTarget) {
+      excludedLater = true;
+      continue;
+    }
     if (t < startMs || t > endMs) continue;
-
     if (etf && (close == null || !isValidRequiredPrice(close))) {
       return { data: [], outcome: 'invalid_etf_observation' };
     }
@@ -128,7 +136,7 @@ export function parseYahooChartBody(
   }
 
   if (rows.length === 0) {
-    return { data: [], outcome: 'zero_valid_rows' };
+    return { data: [], outcome: excludedLater ? 'after_target_only' : 'zero_valid_rows' };
   }
 
   return { data: chronologicalReturns(rows), outcome: 'chart_ok' };
@@ -138,7 +146,8 @@ export async function fetchYahooChart(
   outputSymbol: string,
   yahooTicker: string,
   startDate: Date,
-  endDate: Date
+  endDate: Date,
+  scheduledTarget?: string
 ): Promise<{ data: MarketDataPoint[]; debug: YahooChartDebug; error?: string }> {
   const url = buildYahooChartUrl(yahooTicker, startDate, endDate);
   try {
@@ -174,12 +183,13 @@ export async function fetchYahooChart(
       return { data: [], debug, error: formatYahooFailureHint(debug) };
     }
 
-    const parsed = parseYahooChartBody(outputSymbol, json, startDate, endDate);
+    const parsed = parseYahooChartBody(outputSymbol, json, startDate, endDate, scheduledTarget);
     const debug: YahooChartDebug = {
       request_url_display: url,
       http_status: response.status,
       outcome: parsed.outcome,
-      body_preview: parsed.outcome === 'chart_ok' || parsed.outcome === 'invalid_etf_observation' ? undefined : preview,
+      body_preview: parsed.outcome === 'chart_ok' ||
+        parsed.outcome === 'invalid_etf_observation' || parsed.outcome === 'after_target_only' ? undefined : preview,
       rows_parsed: parsed.data.length,
     };
 

@@ -98,3 +98,50 @@ it('bounds Yahoo closes by valid timestamps and preserves BTC null handling', ()
   assert.deepEqual(parseYahooChartBody('SPY', body, start, end).data.map(p => p.close), [22]);
   assert.equal(parseYahooChartBody('BTC-USD', chart([ts, ts], [20, null]), start, end).data.length, 1);
 });
+
+const later = '2024-03-01,1,2,1,NA,100';
+const next = ts + 86400;
+for (const source of ['Stooq', 'Yahoo']) {
+  const stooq = source === 'Stooq';
+  it(`${source} excludes only proven later sessions before validating closes`, async t => {
+    const { provider, hosts } = fixture(t, stooq ? [header, later, row].join('\n') : null,
+      chart([next, ts], [null, 20]));
+    const rows = await provider.getHistoricalPrices(['SPY'], start, end, day);
+    assert.deepEqual(rows.map(r => [r.close, r.returns]), [[20, 0]]);
+    assert.equal(hosts.length, stooq ? 1 : 2);
+    assert.equal(provider.getDiagnostics().marketstack_probe, undefined);
+    // A caller without a scheduled target must still reject the malformed close.
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end), []);
+    assert.equal(hosts.length, stooq ? 2 : 4);
+  });
+
+  it(`${source} never spends fallback quota for a later-only series`, async t => {
+    const { provider, hosts } = fixture(t, stooq ? header + '\n' + later.replace('NA', '10') : null,
+      chart([next], [10]));
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end, day), []);
+    assert.equal(hosts.length, stooq ? 1 : 2);
+    assert.equal(provider.getDiagnostics().marketstack_probe, undefined);
+    assert.match(provider.getDiagnostics().errors.SPY, /after.*target/i);
+  });
+
+  it(`${source} rejects bad prices on the target even with valid peers and a later row`, async t => {
+    const { provider, hosts } = fixture(t, stooq ? [header, row, row.replace(',20,', ',NA,'), later].join('\n') : null,
+      chart([ts, ts + 60, next], [20, null, 21]));
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end, day), []);
+    assert.equal(hosts.length, stooq ? 1 : 2);
+  });
+
+  it(`${source} cannot ignore an untrustworthy date as future`, async t => {
+    const { provider, hosts } = fixture(t, stooq ? [header, row, '2024-03-32,1,2,1,21,1'].join('\n') : null,
+      chart([ts, next * 1000], [20, 21]));
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end, day), []);
+    assert.equal(hosts.length, stooq ? 1 : 2);
+  });
+}
+
+it('does not treat a later-only Yahoo response beyond the request end as a paid outage', async t => {
+  const { provider, hosts } = fixture(t, null, chart([next + 86400], [null]));
+  assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end, day), []);
+  assert.equal(hosts.length, 2);
+  assert.equal(provider.getDiagnostics().marketstack_probe, undefined);
+});

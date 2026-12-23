@@ -317,6 +317,10 @@ the failed result for diagnosis. Do not infer a provider outage from it.
 - Yahoo requires aligned timestamp and close arrays, positive integer epoch
   seconds and finite positive numeric closes within the requested interval.
   A null in that interval rejects the batch even if a valid peer exists.
+- For scheduled requests, exclude proven later UTC dates before checking
+  their closes. Require valid row structure and date identity first. A series
+  containing only later dates stops with `after_target_only` and cannot
+  initiate another fallback. Earlier bad prices still fail closed.
 - Valid duplicates remain visible to session validation. Transport and empty
   response handling retain their existing fallback rules. This check alone
   cannot establish calendar completeness or confirm the price basis.
