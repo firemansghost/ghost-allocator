@@ -8,6 +8,7 @@
 import { calculateReturn, chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
+import { isValidObservationDate, resolveTargetSessionObservation } from './targetSession';
 import {
   fetchMarketstackEod,
   formatMarketstackFailureHint,
@@ -29,6 +30,15 @@ import {
   formatYahooFailureHint,
   type YahooChartDebug,
 } from './yahooChart';
+
+// Route only on the scheduled target. The engine still validates the full bounded
+// history before any computation. Keep rejected series intact for that check.
+function etfTargetIssue(rows: MarketDataPoint[], symbol: string, target?: string) {
+  if (!target || !rows.length || !isMarketstackEtfFallbackSymbol(symbol)) return null;
+  if (rows.some(row => !isValidObservationDate(row.date))) return 'invalid' as const;
+  const observation = resolveTargetSessionObservation(rows, symbol, target);
+  return observation.ok ? null : observation.reason;
+}
 
 /**
  * Stooq symbol mapping (ticker -> Stooq ID)
@@ -57,7 +67,8 @@ export interface MarketDataProvider {
   getHistoricalPrices(
     symbols: string[],
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    scheduledTarget?: string
   ): Promise<MarketDataPoint[]>;
   getLatestPrice(symbol: string): Promise<MarketDataPoint | null>;
 }
@@ -795,7 +806,8 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
   async getHistoricalPrices(
     symbols: string[],
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    scheduledTarget?: string
   ): Promise<MarketDataPoint[]> {
     this.clearDiagnostics();
     const allData: MarketDataPoint[] = [];
@@ -871,15 +883,21 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
             this.diagnostics.stooq_probe[symbol] = result.debug;
           }
 
-          const stooqUsable = result.debug.outcome === 'csv_ok' && result.data.length > 0;
-          if (stooqUsable) {
+          const stooqHasRows = result.debug.outcome === 'csv_ok' && result.data.length > 0;
+          const stooqIssue = etfTargetIssue(result.data, symbol, scheduledTarget);
+          let selectedIssue = stooqIssue;
+          // A missing date can use a whole alternate series. Do not hide corrupt or
+          // duplicate target observations by switching sources.
+          if (stooqHasRows && stooqIssue !== 'missing') {
             symbolData = result.data;
             this.diagnostics.resolvedIds[symbol] = result.resolvedId;
             this.diagnostics.feed_routing ??= {};
             this.diagnostics.feed_routing[symbol] = 'Stooq (csv_ok)';
           } else if (isMarketstackEtfFallbackSymbol(symbol)) {
             this.diagnostics.feed_routing ??= {};
-            const stooqPart = `Stooq (${result.debug.outcome})`;
+            const stooqPart = stooqIssue
+              ? `Stooq (${result.debug.outcome}, target_${stooqIssue})`
+              : `Stooq (${result.debug.outcome})`;
 
             const yahoo = await fetchYahooChart(symbol, symbol, startDate, endDate);
             this.diagnostics.yahoo_probe ??= {};
@@ -891,12 +909,18 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
               rows_parsed: yahoo.debug.rows_parsed,
             };
 
-            const yahooUsable = yahoo.debug.outcome === 'chart_ok' && yahoo.data.length > 0;
-            if (yahooUsable) {
+            if (yahoo.debug.outcome === 'chart_ok' && yahoo.data.length > 0) {
               symbolData = yahoo.data;
+              selectedIssue = etfTargetIssue(symbolData, symbol, scheduledTarget);
               this.diagnostics.resolvedIds[symbol] = `yahoo:${symbol}`;
               this.diagnostics.feed_routing[symbol] =
                 `${stooqPart} → Yahoo (chart_ok, rows=${yahoo.data.length})`;
+            } else if (stooqIssue) {
+              // The original router never reached paid fallback with nonempty Stooq.
+              // Preserve this limit even if the additional free attempt fails.
+              symbolData = result.data;
+              this.diagnostics.resolvedIds[symbol] = result.resolvedId;
+              this.diagnostics.feed_routing[symbol] = `${stooqPart} → Yahoo (${yahoo.debug.outcome})`;
             } else {
               const yahooPart =
                 yahoo.debug.outcome === 'chart_ok'
@@ -937,6 +961,7 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
                   };
                   if (ms.data.length > 0) {
                     symbolData = ms.data;
+                    selectedIssue = etfTargetIssue(symbolData, symbol, scheduledTarget);
                     this.diagnostics.resolvedIds[symbol] = `marketstack:${symbol}`;
                     this.diagnostics.feed_routing[symbol] =
                       `${stooqPart} → ${yahooPart} → Marketstack (${ms.debug.outcome}, rows=${ms.data.length})`;
@@ -969,6 +994,14 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
             if (symbolData.length === 0) {
               this.diagnostics.errors[symbol] = formatStooqFailureHint(result.debug);
             }
+          }
+          if (selectedIssue) {
+            // Preserve observed counts and dates for the engine's fail-closed target
+            // check. Never report an incomplete panel as a successful recovery.
+            const reason = `target_${selectedIssue}`;
+            this.diagnostics.errors[symbol] = `${symbol}: ${reason} for ${scheduledTarget}`;
+            this.diagnostics.feed_routing ??= {};
+            this.diagnostics.feed_routing[symbol] += ` → rejected (${reason})`;
           }
         }
       }

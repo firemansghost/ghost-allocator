@@ -638,7 +638,8 @@ export async function getGhostRegimeToday(
     let marketData = await defaultMarketDataProvider.getHistoricalPrices(
       allSymbols,
       startDate,
-      endDate
+      endDate,
+      scheduledTargetSession ?? undefined
     );
     firstMarketData = marketData;
 
