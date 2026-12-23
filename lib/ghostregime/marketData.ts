@@ -59,7 +59,8 @@ export interface MarketDataProvider {
   getHistoricalPrices(
     symbols: string[],
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    scheduledTarget?: string
   ): Promise<MarketDataPoint[]>;
   getLatestPrice(symbol: string): Promise<MarketDataPoint | null>;
 }
@@ -308,7 +309,8 @@ async function fetchStooqData(
  */
 async function fetchCboeVix(
   startDate: Date,
-  endDate: Date
+  endDate: Date,
+  scheduledTarget?: string
 ): Promise<{ data: MarketDataPoint[]; error?: string }> {
   try {
     const url = 'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv';
@@ -350,6 +352,8 @@ async function fetchCboeVix(
       if (!parts) return { data: [], error: 'CBOE VIX invalid date' };
       const day = `${parts[3]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
       if (!isIsoCalendarDate(day)) return { data: [], error: 'CBOE VIX invalid date' };
+      // Only a validated civil date can be excluded before price validation.
+      if (scheduledTarget && day > scheduledTarget) continue;
       const date = new Date(day + 'T00:00:00.000Z');
       if (date < startDate || date > endDate) continue;
 
@@ -792,7 +796,8 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
   async getHistoricalPrices(
     symbols: string[],
     startDate: Date,
-    endDate: Date
+    endDate: Date,
+    scheduledTarget?: string
   ): Promise<MarketDataPoint[]> {
     this.clearDiagnostics();
     const allData: MarketDataPoint[] = [];
@@ -802,7 +807,7 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
 
       if (symbol === MARKET_SYMBOLS.VIX) {
         // VIX from CBOE CSV
-        const result = await fetchCboeVix(startDate, endDate);
+        const result = await fetchCboeVix(startDate, endDate, scheduledTarget);
         symbolData = result.data;
         if (result.error) {
           this.diagnostics.errors[symbol] = result.error;

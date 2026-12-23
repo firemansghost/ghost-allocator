@@ -69,3 +69,22 @@ for (const csv of ['Date,Close,Close\n12/23/2026,22,24', 'Date,PrevClose\n12/23/
     assert.equal(error, 'CBOE VIX invalid structure');
   });
 }
+
+for (const [line, expected] of [
+  ['12/24/2026,NA', [22]],
+  ['12/24/2026,32', [22]],
+  ['12/23/2026,NA', []],
+  ['12/22/2026,NA', []],
+  ['12/32/2026,NA', []],
+  ['12/24/2026,32,NA', []],
+] as const) {
+  it(`checks VIX date identity before applying the scheduled cutoff to ${line}`, async t => {
+    const request = t.mock.method(globalThis, 'fetch', async () =>
+      new Response('Date,Close\n' + line + '\n12/23/2026,22'));
+    const rows = await new DefaultMarketDataProvider().getHistoricalPrices(
+      ['VIX'], new Date('2026-12-01'), new Date('2026-12-24T20:00Z'), target
+    );
+    assert.deepEqual(rows.map(r => r.close), expected);
+    assert.equal(request.mock.callCount(), 1);
+  });
+}
