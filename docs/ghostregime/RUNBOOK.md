@@ -305,6 +305,22 @@ Publication verification is separate from freshness WARN. A WARN age with a matc
 - **CSV format change**: Rare, but check if column names changed
 - **Network timeout**: Retry usually works
 
+**ETF observation integrity**
+
+For SPY, GLD, EEM, HYG, IEF, TIP, TLT and UUP, check provider diagnostics for
+`invalid_etf_observation`. A malformed observation rejects that symbol's batch
+and stops further fallback for that symbol. Other symbols continue. Preserve
+the failed result for diagnosis. Do not infer a provider outage from it.
+
+- Stooq accepts the recognized daily CSV header with or without Volume. Require
+  matching row width, a real YYYY-MM-DD date and a finite positive decimal close.
+- Yahoo requires aligned timestamp and close arrays, positive integer epoch
+  seconds and finite positive numeric closes within the requested interval.
+  A null in that interval rejects the batch even if a valid peer exists.
+- Valid duplicates remain visible to session validation. Transport and empty
+  response handling retain their existing fallback rules. This check alone
+  cannot establish calendar completeness or confirm the price basis.
+
 **Stooq**:
 - **API key required**: Plaintext body starting with “Get your apikey” means CSV was not returned — configure `STOOQ_API_KEY`.
 - **Browser / JS challenge**: HTML bodies mentioning JavaScript or browser verification are classified as `stooq_browser_challenge`. For **BTC-USD**, Yahoo is primary. For **core ETFs**, Yahoo chart fallback runs automatically after Stooq failure.

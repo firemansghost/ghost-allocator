@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { it, type TestContext } from 'node:test';
+import { DefaultMarketDataProvider } from '../marketData';
+import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from '../marketstackEod';
+import { resolveTargetSessionObservation } from '../targetSession';
+import { parseYahooChartBody } from '../yahooChart';
+
+const start = new Date('2024-02-01Z');
+const end = new Date('2024-03-02Z');
+const day = '2024-02-29';
+const ts = Date.parse(day + 'T15:00Z') / 1000;
+const header = 'Date,Open,High,Low,Close,Volume';
+const row = day + ',1,2,1,20,100';
+const chart = (timestamp: unknown, close: unknown) => ({
+  chart: { result: [{ timestamp, indicators: { quote: [{ close }] } }] },
+});
+
+function fixture(t: TestContext, csv: string | null, json?: unknown) {
+  // An otherwise open simulated paid gate must not be reached on corrupt inputs.
+  const previous = process.env;
+  process.env = { ...previous, NODE_ENV: 'production', VERCEL_ENV: 'production', NEXT_PHASE: '',
+    ALLOW_MARKETSTACK_FALLBACK: 'true', DISABLE_MARKETSTACK_FALLBACK: 'false',
+    MARKETSTACK_ACCESS_KEY: 'fixture', STOOQ_API_KEY: '' };
+  t.after(() => { process.env = previous; });
+  const hosts: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+    const host = new URL(String(url)).hostname;
+    hosts.push(host);
+    if (host === 'stooq.com') return csv === null ? new Response('', { status: 403 }) : new Response(csv);
+    if (host === 'query1.finance.yahoo.com' && json) return Response.json(json);
+    return new Response('', { status: 503 });
+  });
+  return { provider: new DefaultMarketDataProvider(), hosts };
+}
+
+for (const bad of ['22junk', 'NA', '', 'Infinity', '-1', '0', '0x10', '2e2', '9'.repeat(400)]) {
+  it(`rejects Stooq invalid close ${bad.slice(0, 10)} even beside a valid target`, async t => {
+    const { provider, hosts } = fixture(t, [header, row, day + ',1,2,1,' + bad + ',1'].join('\n'));
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end), []);
+    assert.deepEqual(hosts, ['stooq.com']);
+    const probe = provider.getDiagnostics().stooq_probe?.SPY;
+    assert.equal(probe?.outcome, 'invalid_etf_observation');
+    assert.equal(probe?.body_preview, '');
+  });
+}
+
+it('rejects Stooq date rollover for all eight ETFs', async t => {
+  const symbols = [...MARKETSTACK_ETF_FALLBACK_SYMBOLS];
+  const { provider, hosts } = fixture(t, [header, row, '2024-02-30,1,2,1,20,1'].join('\n'));
+  assert.deepEqual(await provider.getHistoricalPrices(symbols, start, end), []);
+  assert.deepEqual(hosts, symbols.map(() => 'stooq.com'));
+});
+
+for (const [i, bad] of ['2024-2-9,1,2,1,20,1', day + ',1,2', row + ',4'].entries()) {
+  it(`rejects malformed Stooq row ${i + 1} without fallback`, async t => {
+    const { provider, hosts } = fixture(t, [header, bad, row].join('\n'));
+    assert.deepEqual(await provider.getHistoricalPrices(['GLD'], start, end), []);
+    assert.deepEqual(hosts, ['stooq.com']);
+  });
+}
+
+for (const [i, body] of [
+  chart([ts, ts], [20, null]), chart([ts, ts], [null, 20]), chart([ts, ts], [20]),
+  chart([ts], [20, 21]), chart([ts, null], [20, 21]), chart([String(ts)], [20]),
+  chart([ts], ['20']), chart([ts], [0]), chart([ts], [-1]), chart([ts], []),
+  chart([ts + 0.5], [20]), chart([1e15], [20]), chart([ts], [null]),
+].entries()) {
+  it(`rejects malformed Yahoo ETF observations ${i + 1} without paid escalation`, async t => {
+    const { provider, hosts } = fixture(t, null, body);
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end), []);
+    assert.deepEqual(hosts, ['stooq.com', 'query1.finance.yahoo.com']);
+    const d = provider.getDiagnostics();
+    assert.equal(d.yahoo_probe?.SPY.outcome, 'invalid_etf_observation');
+    assert.equal(d.yahoo_probe?.SPY.body_preview, undefined);
+    assert.equal(d.marketstack_probe, undefined);
+  });
+}
+
+it('accepts five-column Stooq, blanks, CRLF, descending leap-day closes and computes returns', async t => {
+  const { provider, hosts } = fixture(t,
+    '\uFEFFDate,Open,High,Low,Close\r\n2024-03-01,1,2,1,22.00\r\n\r\n2024-02-29,1,2,1,20');
+  const rows = await provider.getHistoricalPrices(['GLD'], start, end);
+  assert.deepEqual(rows.map(p => p.returns), [0, 0.1]);
+  assert.deepEqual(hosts, ['stooq.com']);
+});
+
+it('retains valid duplicates for target validation on both feeds', async t => {
+  const { provider } = fixture(t, [header, row, row].join('\n'));
+  for (const rows of [await provider.getHistoricalPrices(['SPY'], start, end),
+    parseYahooChartBody('SPY', chart([ts, ts + 60], [20, 21]), start, end).data]) {
+    assert.equal(rows.length, 2);
+    assert.deepEqual(resolveTargetSessionObservation(rows, 'SPY', day), { ok: false, reason: 'duplicate' });
+  }
+});
+
+it('bounds Yahoo closes by valid timestamps and preserves BTC null handling', () => {
+  const body = chart([ts - 40 * 86400, ts], [null, 22]);
+  assert.deepEqual(parseYahooChartBody('SPY', body, start, end).data.map(p => p.close), [22]);
+  assert.equal(parseYahooChartBody('BTC-USD', chart([ts, ts], [20, null]), start, end).data.length, 1);
+});

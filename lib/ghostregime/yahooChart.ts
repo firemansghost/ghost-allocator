@@ -2,14 +2,18 @@
  * Yahoo Finance chart API — daily close series for GhostRegime (BTC-USD bootstrap + ETF fallback).
  */
 
+import { isMarketstackEtfFallbackSymbol } from './marketstackEod';
+import { isValidRequiredPrice } from './targetSession';
 import { chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
 
 const YAHOO_BTC_SYMBOL = 'BTC-USD';
+const MAX_SESSION_SECONDS = Date.parse('9999-12-31T23:59:59Z') / 1000;
 
 export type YahooChartOutcome =
   | 'chart_ok'
+  | 'invalid_etf_observation'
   | 'http_not_ok'
   | 'malformed_json'
   | 'missing_result'
@@ -41,6 +45,8 @@ export function buildYahooChartUrl(
 export function formatYahooFailureHint(debug: YahooChartDebug): string {
   const p = (debug.body_preview || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   switch (debug.outcome) {
+    case 'invalid_etf_observation':
+      return 'Yahoo ETF observation rejected. No paid fallback attempted.';
     case 'http_not_ok':
       return `Yahoo chart HTTP ${debug.http_status}. Preview: ${p}`;
     case 'malformed_json':
@@ -82,11 +88,17 @@ export function parseYahooChartBody(
   }
 
   const timestamps = result.timestamp;
+  const closes = result.indicators?.quote?.[0]?.close;
+  const etf = isMarketstackEtfFallbackSymbol(symbol);
+  // Parallel arrays are one series. Truncation could silently remove a conflicting date.
+  if (etf && (timestamps != null || closes != null) &&
+      (!Array.isArray(timestamps) || !Array.isArray(closes) || timestamps.length !== closes.length)) {
+    return { data: [], outcome: 'invalid_etf_observation' };
+  }
   if (!timestamps?.length) {
     return { data: [], outcome: 'missing_timestamps' };
   }
 
-  const closes = result.indicators?.quote?.[0]?.close;
   if (!closes?.length) {
     return { data: [], outcome: 'missing_close' };
   }
@@ -99,12 +111,19 @@ export function parseYahooChartBody(
   for (let i = 0; i < len; i++) {
     const ts = timestamps[i];
     const close = closes[i];
-    if (ts == null || close == null || !Number.isFinite(close)) continue;
+    if (etf && (!Number.isSafeInteger(ts) || ts <= 0 || ts > MAX_SESSION_SECONDS)) {
+      return { data: [], outcome: 'invalid_etf_observation' };
+    }
+    if (ts == null) continue;
 
     const date = new Date(ts * 1000);
     const t = date.getTime();
     if (t < startMs || t > endMs) continue;
 
+    if (etf && (close == null || !isValidRequiredPrice(close))) {
+      return { data: [], outcome: 'invalid_etf_observation' };
+    }
+    if (close == null || !Number.isFinite(close)) continue;
     rows.push({ symbol, date, close });
   }
 
@@ -160,7 +179,7 @@ export async function fetchYahooChart(
       request_url_display: url,
       http_status: response.status,
       outcome: parsed.outcome,
-      body_preview: parsed.outcome === 'chart_ok' ? undefined : preview,
+      body_preview: parsed.outcome === 'chart_ok' || parsed.outcome === 'invalid_etf_observation' ? undefined : preview,
       rows_parsed: parsed.data.length,
     };
 

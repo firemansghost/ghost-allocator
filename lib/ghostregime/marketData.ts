@@ -5,6 +5,8 @@
  * AlphaVantage (PDBC with DBC/Stooq fallback)
  */
 
+import { isIsoCalendarDate } from './usEquityCalendar';
+import { isValidRequiredPrice } from './targetSession';
 import { calculateReturn, chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
 import { MARKET_SYMBOLS } from './config';
@@ -113,6 +115,7 @@ function buildStooqCsvUrl(
 
 export type StooqFetchOutcome =
   | 'csv_ok'
+  | 'invalid_etf_observation'
   | 'stooq_apikey_gate'
   | 'stooq_browser_challenge'
   | 'non_csv_unexpected'
@@ -150,6 +153,8 @@ function emptyStooqDebug(
 export function formatStooqFailureHint(debug: StooqFetchDebug): string {
   const p = debug.body_preview.replace(/\s+/g, ' ').trim().slice(0, 200);
   switch (debug.outcome) {
+    case 'invalid_etf_observation':
+      return 'Stooq ETF observation rejected. No fallback attempted.';
     case 'stooq_apikey_gate':
       return `Stooq returned API-key/captcha instructions instead of CSV. Set env STOOQ_API_KEY (see https://stooq.com/q/d/?s=spy.us&get_apikey). Preview: ${p}`;
     case 'stooq_browser_challenge':
@@ -254,19 +259,24 @@ async function fetchStooqData(
     }
 
     const data: MarketDataPoint[] = [];
-
+    const etf = isMarketstackEtfFallbackSymbol(symbol);
+    const width = firstLine.split(',').length;
     for (let i = 1; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
       const parts = lines[i].split(',');
-      // OHLC daily: 5 cols without Volume, 6 with Volume (close is index 4)
-      if (parts.length < 5) continue;
-
-      const dateStr = parts[0];
-      const close = parseFloat(parts[4]);
-
-      if (isNaN(close)) continue;
-
-      const date = new Date(dateStr);
-      data.push({ symbol, date, close });
+      const dateStr = parts[0].trim();
+      const token = parts[4]?.trim() ?? '';
+      const close = etf ? Number(token) : parseFloat(token);
+      // Never drop a malformed peer of a valid session or reclassify it as an outage.
+      if (etf && (parts.length !== width || !isIsoCalendarDate(dateStr) ||
+          !/^\d+(?:\.\d+)?$/.test(token) || !isValidRequiredPrice(close))) {
+        return {
+          data: [], resolvedId: stooqId,
+          debug: emptyStooqDebug(displayUrl, response.status, contentType, '', 'invalid_etf_observation'),
+        };
+      }
+      if (parts.length < 5 || isNaN(close)) continue;
+      data.push({ symbol, date: new Date(dateStr), close });
     }
 
     const sorted = chronologicalReturns(data);
@@ -869,6 +879,13 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
           if (result.debug.outcome !== 'csv_ok') {
             if (!this.diagnostics.stooq_probe) this.diagnostics.stooq_probe = {};
             this.diagnostics.stooq_probe[symbol] = result.debug;
+            if (result.debug.outcome === 'invalid_etf_observation') {
+              this.diagnostics.resolvedIds[symbol] = result.resolvedId;
+              this.diagnostics.errors[symbol] = formatStooqFailureHint(result.debug);
+              this.diagnostics.feed_routing ??= {};
+              this.diagnostics.feed_routing[symbol] = 'Stooq (invalid_etf_observation)';
+              continue;
+            }
           }
 
           const stooqUsable = result.debug.outcome === 'csv_ok' && result.data.length > 0;
@@ -890,6 +907,12 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
               body_preview: yahoo.debug.body_preview,
               rows_parsed: yahoo.debug.rows_parsed,
             };
+            if (yahoo.debug.outcome === 'invalid_etf_observation') {
+              this.diagnostics.resolvedIds[symbol] = `yahoo:${symbol}`;
+              this.diagnostics.errors[symbol] = formatYahooFailureHint(yahoo.debug);
+              this.diagnostics.feed_routing[symbol] = `${stooqPart} → Yahoo (invalid_etf_observation)`;
+              continue;
+            }
 
             const yahooUsable = yahoo.debug.outcome === 'chart_ok' && yahoo.data.length > 0;
             if (yahooUsable) {
