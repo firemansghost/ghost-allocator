@@ -2,9 +2,9 @@ name: GhostRegime Daily Refresh
 
 on:
   schedule:
-    # Primary: 03:30 UTC Tue–Sat ≈ 21:30 America/Chicago Mon–Fri (CST) / 22:30 CDT prior evening.
-    # Includes Friday's US equity session; excludes Sunday evening (no Mon 03:30 UTC run).
-    - cron: "30 3 * * 2-6"
+    # Pilot primary at 10:30 UTC Tue–Sat (04:30 CST / 05:30 CDT).
+    # Saturday covers Friday. The existing session resolver handles market holidays.
+    - cron: "30 10 * * 2-6"
     # Morning recovery: 12:30 UTC Tue–Sat ≈ 06:30 CST / 07:30 CDT same morning.
     # Same scheduled-mode refresh as primary (latest eligible completed US equity session).
     # Intended to retry after overnight BTC/Yahoo target-key incompleteness; when the tip is
