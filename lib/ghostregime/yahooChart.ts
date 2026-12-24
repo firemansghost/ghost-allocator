@@ -3,10 +3,12 @@
  */
 
 import { isMarketstackEtfFallbackSymbol } from './marketstackEod';
-import { isValidRequiredPrice, marketPointDateKey } from './targetSession';
+import { isValidRequiredPrice, marketPointDateKey, TARGET_SESSION_VAMS_SYMBOLS } from './targetSession';
 import { chronologicalReturns } from './dataWindows';
 import type { MarketDataPoint } from './types';
-import { MARKET_SYMBOLS } from './config';
+import { isUsEquityTradingSession } from './usEquityCalendar';
+import { studyCalendar } from './studyCalendar';
+import { MARKET_SYMBOLS, TR_252, TR_63, VAMS_MIN_OBSERVATIONS_AT_ASOF } from './config';
 
 const YAHOO_BTC_SYMBOL = 'BTC-USD';
 const MAX_SESSION_SECONDS = Date.parse('9999-12-31T23:59:59Z') / 1000;
@@ -29,6 +31,7 @@ export interface YahooChartDebug {
   outcome: YahooChartOutcome;
   body_preview?: string;
   rows_parsed?: number;
+  omitted_null_day?: string;
 }
 
 export function buildYahooChartUrl(
@@ -69,6 +72,26 @@ export function formatYahooFailureHint(debug: YahooChartDebug): string {
   }
 }
 
+// This exception requires affirmative evidence. Never infer lookback from row count alone.
+function canOmitHistoricalNull(symbol: string, target: string, missing: string, rows: MarketDataPoint[]) {
+  if (!isUsEquityTradingSession(target) || !isUsEquityTradingSession(missing)) return false;
+  const driver = TARGET_SESSION_VAMS_SYMBOLS.some(s => s === symbol);
+  const depth = driver ? TR_252 : TR_63;
+  if (driver && rows.length < VAMS_MIN_OBSERVATIONS_AT_ASOF) return false;
+  const days = new Set<string>();
+  for (const row of rows) {
+    const day = marketPointDateKey(row.date);
+    if (day === missing || days.has(day) || !isUsEquityTradingSession(day)) return false;
+    days.add(day);
+  }
+  try {
+    const active = studyCalendar(target, false).slice(-depth);
+    return missing < active[0] && active.every(day => days.has(day));
+  } catch {
+    return false;
+  }
+}
+
 /** Parse Yahoo v8 chart JSON into ascending daily MarketDataPoint rows (UTC date keys). */
 export function parseYahooChartBody(
   symbol: string,
@@ -76,10 +99,11 @@ export function parseYahooChartBody(
   startDate: Date,
   endDate: Date,
   scheduledTarget?: string
-): { data: MarketDataPoint[]; outcome: YahooChartOutcome } {
+): { data: MarketDataPoint[]; outcome: YahooChartOutcome; omitted_null_day?: string } {
   const root = json as {
     chart?: {
       result?: Array<{
+        meta?: { symbol?: string };
         timestamp?: number[];
         indicators?: { quote?: Array<{ close?: Array<number | null> }> };
       }>;
@@ -111,6 +135,7 @@ export function parseYahooChartBody(
   const endMs = endDate.getTime();
   const rows: MarketDataPoint[] = [];
 
+  let missing: string | undefined;
   let excludedLater = false;
   const len = Math.min(timestamps.length, closes.length);
   for (let i = 0; i < len; i++) {
@@ -128,6 +153,10 @@ export function parseYahooChartBody(
       continue;
     }
     if (t < startMs || t > endMs) continue;
+    if (etf && close === null && scheduledTarget && !missing && result.meta?.symbol === symbol) {
+      missing = marketPointDateKey(date);
+      continue;
+    }
     if (etf && (close == null || !isValidRequiredPrice(close))) {
       return { data: [], outcome: 'invalid_etf_observation' };
     }
@@ -135,6 +164,16 @@ export function parseYahooChartBody(
     rows.push({ symbol, date, close });
   }
 
+  if (missing) {
+    if (!scheduledTarget || !canOmitHistoricalNull(symbol, scheduledTarget, missing, rows)) {
+      return { data: [], outcome: 'invalid_etf_observation' };
+    }
+    const data = chronologicalReturns(rows);
+    // A multi-session change across a gap is not a daily return.
+    const next = data.find(row => marketPointDateKey(row.date) > missing);
+    if (next) delete next.returns;
+    return { data, outcome: 'chart_ok', omitted_null_day: missing };
+  }
   if (rows.length === 0) {
     return { data: [], outcome: excludedLater ? 'after_target_only' : 'zero_valid_rows' };
   }
@@ -191,6 +230,7 @@ export async function fetchYahooChart(
       body_preview: parsed.outcome === 'chart_ok' ||
         parsed.outcome === 'invalid_etf_observation' || parsed.outcome === 'after_target_only' ? undefined : preview,
       rows_parsed: parsed.data.length,
+      omitted_null_day: parsed.omitted_null_day,
     };
 
     if (parsed.outcome !== 'chart_ok') {

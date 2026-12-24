@@ -768,6 +768,7 @@ export interface ProviderDiagnostics {
       outcome: string;
       body_preview?: string;
       rows_parsed?: number;
+      omitted_null_day?: string;
     }
   >;
   /** Marketstack EOD probe when emergency fallback ran (or failed) */
@@ -920,6 +921,7 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
               outcome: yahoo.debug.outcome,
               body_preview: yahoo.debug.body_preview,
               rows_parsed: yahoo.debug.rows_parsed,
+              omitted_null_day: yahoo.debug.omitted_null_day,
             };
             if (yahoo.debug.outcome === 'invalid_etf_observation' || yahoo.debug.outcome === 'after_target_only') {
               this.diagnostics.resolvedIds[symbol] = `yahoo:${symbol}`;

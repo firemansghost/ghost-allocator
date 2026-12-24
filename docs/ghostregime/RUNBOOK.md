@@ -316,11 +316,19 @@ the failed result for diagnosis. Do not infer a provider outage from it.
   matching row width, a real YYYY-MM-DD date and a finite positive decimal close.
 - Yahoo requires aligned timestamp and close arrays, positive integer epoch
   seconds and finite positive numeric closes within the requested interval.
-  A null in that interval rejects the batch even if a valid peer exists.
+  Scheduled Yahoo requests may omit one explicit null only for a matching
+  ticker on a unique trading date before a complete active window (252
+  equity sessions for SPY and GLD, 63 for the other six). SPY and GLD must
+  retain at least 400 distinct valid sessions. Reject duplicates, off-calendar
+  dates, unavailable calendars and multiple in-range nulls on this path.
+  Inspect `yahoo_probe[symbol].omitted_null_day`. No price is filled and
+  the first return across the gap is left undefined. Unscheduled requests
+  remain strict. Missing timestamps without a null are a separate window
+  integrity issue.
 - For scheduled requests, exclude proven later UTC dates before checking
   their closes. Require valid row structure and date identity first. A series
   containing only later dates stops with `after_target_only` and cannot
-  initiate another fallback. Earlier bad prices still fail closed.
+  initiate another fallback. Other invalid prices still fail closed.
 - Valid duplicates remain visible to session validation. Transport and empty
   response handling retain their existing fallback rules. This check alone
   cannot establish calendar completeness or confirm the price basis.

@@ -5,6 +5,8 @@ import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from '../marketstackEod';
 import { resolveTargetSessionObservation } from '../targetSession';
 import { parseYahooChartBody } from '../yahooChart';
 
+import { addCalendarDaysIso, isUsEquityTradingSession } from '../usEquityCalendar';
+
 const start = new Date('2024-02-01Z');
 const end = new Date('2024-03-02Z');
 const day = '2024-02-29';
@@ -144,4 +146,57 @@ it('does not treat a later-only Yahoo response beyond the request end as a paid 
   assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end, day), []);
   assert.equal(hosts.length, 2);
   assert.equal(provider.getDiagnostics().marketstack_probe, undefined);
+});
+
+const target = '2026-12-23';
+const sessions = Array.from({ length: 600 }, (_, i) => addCalendarDaysIso(target, i - 599))
+  .filter(isUsEquityTradingSession);
+const from = new Date('2025-05-03Z');
+const through = new Date(target + 'T23:59:59Z');
+function history(symbol: string, offsets: number[], days = sessions) {
+  const result = chart(days.map(d => Date.parse(d + 'T15:00Z') / 1000),
+    days.map((_, i) => offsets.includes(days.length - 1 - i) ? null : 100 + i)).chart.result[0];
+  return { chart: { result: [{ ...result, meta: { symbol } }] } };
+}
+
+for (const symbol of MARKETSTACK_ETF_FALLBACK_SYMBOLS) {
+  const depth = symbol === 'SPY' || symbol === 'GLD' ? 252 : 63;
+  it(symbol + ' permits one null only strictly before its complete active window', () => {
+    const parse = (offset: number) => parseYahooChartBody(symbol, history(symbol, [offset]), from, through, target);
+    for (const offset of [0, 1, depth - 1]) assert.equal(parse(offset).outcome, 'invalid_etf_observation');
+    const ok = parse(depth);
+    const full = parseYahooChartBody(symbol, history(symbol, []), from, through, target);
+    assert.equal(ok.outcome, 'chart_ok');
+    assert.equal(ok.data.length, 412);
+    assert.deepEqual(ok.data.slice(-depth).map(r => r.close), full.data.slice(-depth).map(r => r.close));
+    if (depth === 252) assert.deepEqual(ok.data.slice(-63), full.data.slice(-63));
+  });
+}
+
+it('handles a single old null without hiding the date, paying, or filling the gap', async t => {
+  const { provider, hosts } = fixture(t, null, history('SPY', [300]));
+  const rows = await provider.getHistoricalPrices(['SPY'], from, through, target);
+  assert.equal(rows.length, 412);
+  assert.equal(rows[112].returns, undefined);
+  assert.equal(rows.some(r => r.date.toISOString().startsWith(sessions[112])), false);
+  assert.equal(provider.getDiagnostics().yahoo_probe?.SPY.omitted_null_day, sessions[112]);
+  assert.deepEqual(hosts, ['stooq.com', 'query1.finance.yahoo.com']);
+});
+
+it('rejects an active December 22 null without falling through to a paid source', async t => {
+  const { provider, hosts } = fixture(t, null, history('SPY', [1]));
+  assert.equal(sessions.at(-2), '2026-12-22');
+  assert.deepEqual(await provider.getHistoricalPrices(['SPY'], from, through, target), []);
+  assert.deepEqual(hosts, ['stooq.com', 'query1.finance.yahoo.com']);
+});
+
+it('requires unique dates, verified identity, sufficient history and a complete window for an exception', () => {
+  for (const body of [
+    history('SPY', [300, 301]), history('SPY', [300], sessions.slice(-400)),
+    history('SPY', [300], [sessions[112], ...sessions]), history('GLD', [300]),
+    history('SPY', [300], sessions.filter(d => d !== '2026-12-22')),
+    history('SPY', [300], sessions.slice(0, -1)),
+    history('SPY', [300], ['2025-05-04', ...sessions]),
+  ]) assert.equal(parseYahooChartBody('SPY', body, from, through, target).outcome, 'invalid_etf_observation');
+  assert.equal(parseYahooChartBody('SPY', history('SPY', [300]), from, through).outcome, 'invalid_etf_observation');
 });
