@@ -215,3 +215,30 @@ Dates use UTC keys. The report contains no raw price or return values.
 
 This diagnostic does not change production validation or the strict complete
 panel requirement for the separate provider comparison.
+
+### GR2-4Y · Offline recovery triage
+
+[planRecovery](./recovery-plan.ts) accepts synthetic classifications for exactly
+one target and vintage, one per mandatory symbol. It cannot verify a caller's
+claims. Use `complete` only for independently checked identity, coverage and
+active windows, including the completed UTC Bitcoin day. A count or a successful
+HTTP response is insufficient. Unverified evidence is `unknown`. Malformed,
+duplicate or ambiguous data is `invalid`. Use `interior_gap` for an active gap
+even if the target is also absent. Only a clean target-only absence qualifies
+as `missing_target`.
+
+BTC, VIX and PDBC must be complete before ETF planning. Each missing ETF
+requires both free routes exhausted, a separately verified exchange and
+affirmative rights and isolation evidence. A disposable v2 simulation checks
+the entire proposed batch against the supplied cycle, counters, reservations
+and explicit simulated flags. Calendar coverage must support 400 sessions.
+`budget_blocked` includes inability to construct this window. No partial plans.
+
+`attempts` counts hypothetical whole histories, never actual calls. A study
+candidate grants no authority to fetch, substitute, publish or reserve quota.
+There is no runtime wiring. A future candidate still needs independent
+missing-date verification, price-basis, pair, panel and model comparisons.
+
+```powershell
+node --import tsx lib/ghostregime/__tests__/recoveryPlan.test.ts
+```
