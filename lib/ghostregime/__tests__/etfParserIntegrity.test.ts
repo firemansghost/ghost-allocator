@@ -14,7 +14,7 @@ const ts = Date.parse(day + 'T15:00Z') / 1000;
 const header = 'Date,Open,High,Low,Close,Volume';
 const row = day + ',1,2,1,20,100';
 const chart = (timestamp: unknown, close: unknown) => ({
-  chart: { result: [{ timestamp, indicators: { quote: [{ close }] } }] },
+  chart: { result: [{ meta: { symbol: 'SPY' }, timestamp, indicators: { quote: [{ close }] } }] },
 });
 
 function fixture(t: TestContext, csv: string | null, json?: unknown) {
@@ -199,4 +199,48 @@ it('requires unique dates, verified identity, sufficient history and a complete 
     history('SPY', [300], ['2025-05-04', ...sessions]),
   ]) assert.equal(parseYahooChartBody('SPY', body, from, through, target).outcome, 'invalid_etf_observation');
   assert.equal(parseYahooChartBody('SPY', history('SPY', [300]), from, through).outcome, 'invalid_etf_observation');
+});
+
+for (const symbol of MARKETSTACK_ETF_FALLBACK_SYMBOLS) {
+  it(symbol + ' requires its own exact Yahoo identity on a full, non-null history', () => {
+    const days = sessions.slice(-400);
+    const correct = history(symbol, [], days);
+    const other = history(symbol === 'SPY' ? 'GLD' : 'SPY', [], days);
+    for (const cutoff of [target, undefined]) {
+      const rows = parseYahooChartBody(symbol, correct, from, through, cutoff).data;
+      assert.equal(rows.length, 400);
+      assert.ok(rows.every(row => row.symbol === symbol));
+      assert.deepEqual(parseYahooChartBody(symbol, other, from, through, cutoff),
+        { outcome: 'invalid_etf_observation', data: [] });
+    }
+  });
+}
+
+const valid = chart([ts], [20]).chart.result[0];
+for (const [name, result] of Object.entries({
+  absent: [{ ...valid, meta: undefined }],
+  empty: [{ ...valid, meta: {} }],
+  wrong: [{ ...valid, meta: { symbol: 'GLD' } }],
+  case: [{ ...valid, meta: { symbol: 'spy' } }],
+  padded: [{ ...valid, meta: { symbol: 'SPY ' } }],
+  array: [{ ...valid, meta: { symbol: ['SPY'] } }],
+  ambiguous: [valid, { ...valid, meta: { symbol: 'GLD' } }],
+  nullFirst: [null, valid],
+  malformed: { 0: valid },
+  conflictingQuote: [{ ...valid, indicators: { quote: [{ close: [20] }, { close: [21] }] } }],
+})) {
+  it('rejects Yahoo identity defect without paid escalation or body preview: ' + name, async t => {
+    const { provider, hosts } = fixture(t, null, { chart: { result } });
+    assert.deepEqual(await provider.getHistoricalPrices(['SPY'], start, end, day), []);
+    assert.deepEqual(hosts, ['stooq.com', 'query1.finance.yahoo.com']);
+    const diag = provider.getDiagnostics();
+    assert.equal(diag.yahoo_probe?.SPY.outcome, 'invalid_etf_observation');
+    assert.equal(diag.yahoo_probe?.SPY.body_preview, undefined);
+    assert.equal(diag.marketstack_probe, undefined);
+  });
+}
+
+it('rejects a matching Yahoo ETF result accompanied by a chart error', () => {
+  const body = { chart: { result: [valid], error: { code: 'fixture' } } };
+  assert.equal(parseYahooChartBody('SPY', body, start, end).outcome, 'invalid_etf_observation');
 });

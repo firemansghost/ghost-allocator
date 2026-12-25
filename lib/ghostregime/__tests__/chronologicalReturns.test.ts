@@ -11,7 +11,7 @@ const sessions = days.filter(isUsEquityTradingSession);
 function chart(swapped: boolean) {
   const pairs = sessions.slice(-400).map((day, i) => [Date.parse(day) / 1000, 100 + i * 0.02 + (i % 2) * 0.5]);
   if (swapped) [pairs[350], pairs[395]] = [pairs[395], pairs[350]];
-  const body = { chart: { result: [{ timestamp: pairs.map(p => p[0]),
+  const body = { chart: { result: [{ meta: { symbol: 'SPY' }, timestamp: pairs.map(p => p[0]),
     indicators: { quote: [{ close: pairs.map(p => p[1]) }] } }] } };
   return parseYahooChartBody('SPY', body, new Date(days[0]), new Date(target)).data;
 }

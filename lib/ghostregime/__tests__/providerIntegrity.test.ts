@@ -23,6 +23,7 @@ it('reproduces the Dec 15 stale chart path with the current router entirely mock
     if (!host.includes('yahoo')) throw new Error('unexpected host');
     const stale = spy.slice(-413, -1);
     return Response.json({ chart: { result: [{
+      meta: { symbol: 'SPY' },
       timestamp: stale.map(x => x.date.getTime() / 1000),
       indicators: { quote: [{ close: stale.map(x => x.close) }] },
     }], error: null } });

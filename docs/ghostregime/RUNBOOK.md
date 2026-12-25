@@ -314,6 +314,10 @@ the failed result for diagnosis. Do not infer a provider outage from it.
 
 - Stooq accepts the recognized daily CSV header with or without Volume. Require
   matching row width, a real YYYY-MM-DD date and a finite positive decimal close.
+- Every nonempty Yahoo ETF response must have one result, one quote series,
+  no chart error and an exact match between meta.symbol and the requested ticker.
+  Reject ambiguous or missing identity before filtering dates. Do not escalate
+  such a rejection to a paid source. Empty results retain the outage path.
 - Yahoo requires aligned timestamp and close arrays, positive integer epoch
   seconds and finite positive numeric closes within the requested interval.
   Scheduled Yahoo requests may omit one explicit null only for a matching

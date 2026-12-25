@@ -102,6 +102,7 @@ export function parseYahooChartBody(
 ): { data: MarketDataPoint[]; outcome: YahooChartOutcome; omitted_null_day?: string } {
   const root = json as {
     chart?: {
+      error?: unknown;
       result?: Array<{
         meta?: { symbol?: string };
         timestamp?: number[];
@@ -110,14 +111,22 @@ export function parseYahooChartBody(
     };
   };
 
-  const result = root?.chart?.result?.[0];
+  const etf = isMarketstackEtfFallbackSymbol(symbol);
+  const results = root?.chart?.result;
+  const result = results?.[0];
+  // Preserve the existing outage path for absent/empty results. Never relabel
+  // an ambiguous or unidentified ETF series, even when all closes are present.
+  if (etf && results != null && (!Array.isArray(results) || results.length > 1 ||
+      (results.length === 1 && (root.chart?.error != null || result?.meta?.symbol !== symbol ||
+        !Array.isArray(result.indicators?.quote) || result.indicators.quote.length !== 1)))) {
+    return { data: [], outcome: 'invalid_etf_observation' };
+  }
   if (!result) {
     return { data: [], outcome: 'missing_result' };
   }
 
   const timestamps = result.timestamp;
   const closes = result.indicators?.quote?.[0]?.close;
-  const etf = isMarketstackEtfFallbackSymbol(symbol);
   // Parallel arrays are one series. Truncation could silently remove a conflicting date.
   if (etf && (timestamps != null || closes != null) &&
       (!Array.isArray(timestamps) || !Array.isArray(closes) || timestamps.length !== closes.length)) {
@@ -153,7 +162,7 @@ export function parseYahooChartBody(
       continue;
     }
     if (t < startMs || t > endMs) continue;
-    if (etf && close === null && scheduledTarget && !missing && result.meta?.symbol === symbol) {
+    if (etf && close === null && scheduledTarget && !missing) {
       missing = marketPointDateKey(date);
       continue;
     }
