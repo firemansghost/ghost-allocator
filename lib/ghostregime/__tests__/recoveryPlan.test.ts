@@ -1,3 +1,4 @@
+import { inspectBtc, studyBtcRecovery } from '../../../scripts/ghostregime/research/btc-integrity';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { planRecovery, type RecoveryInput } from '../../../scripts/ghostregime/research/recovery-plan';
@@ -67,4 +68,83 @@ it('respects account, cycle, existing reservations, target, environment and full
     blocked({ ...input, usage: { ...input.usage, ...patch } }, 'budget_blocked');
   }
   blocked({ ...input, simulatedEnv: { NODE_ENV: 'production' } }, 'budget_blocked');
+});
+
+
+const day = 86400;
+const end = Date.parse(target + 'T00:00:00Z') / 1000;
+const cutoff = end + day;
+function fixture(skip: number[] = [], size = 402) {
+  const offsets = Array.from({ length: size + 1 }, (_, i) => i - 1).filter(i => !skip.includes(i));
+  const timestamp = offsets.map(i => end - i * day);
+  const close: unknown[] = offsets.map(i => 100 + i % 7);
+  const meta = { symbol: 'BTC-USD', currency: 'USD', instrumentType: 'CRYPTOCURRENCY',
+    dataGranularity: '1d', gmtoffset: 0, exchangeTimezoneName: 'UTC' };
+  const result = { meta, timestamp, indicators: { quote: [{ close }] } };
+  return { raw: { chart: { error: null, result: [result] } }, timestamp, close, meta };
+}
+
+it('accepts exactly 400 completed days in descending order and excludes the open day', () => {
+  const { raw } = fixture([], 400);
+  const before = JSON.stringify(raw);
+  const { btc, plan } = studyBtcRecovery(input, raw, cutoff);
+  assert.deepEqual(btc, { state: 'complete', reason: 'covered', eligible: 400, excluded: 1, warnings: [] });
+  assert.equal(plan.attempts, 8);
+  assert.equal(JSON.stringify(raw), before);
+  assert.equal(inspectBtc(raw, target, cutoff - 1).reason, 'cutoff');
+  assert.equal(inspectBtc(raw, target, cutoff * 1000).reason, 'cutoff');
+  assert.equal(inspectBtc(raw, '2026-02-30', cutoff).reason, 'target');
+});
+
+for (const [offset, state] of [[0, 'missing_target'], [1, 'interior_gap'], [3, 'interior_gap'],
+  [251, 'interior_gap'], [252, 'complete'], [300, 'complete']] as const) {
+  it('classifies BTC omission at calendar offset ' + offset, () => {
+    const { btc, plan } = studyBtcRecovery(input, fixture([offset]).raw, cutoff);
+    assert.equal(btc.state, state);
+    assert.deepEqual(btc.warnings, offset >= 252 ? ['older_gap'] : []);
+    assert.equal(plan.attempts, offset >= 252 ? 8 : 0);
+    if (offset < 252) assert.equal(plan.reason, 'non_etf_blocker');
+  });
+}
+
+const defects: Record<string, (f: ReturnType<typeof fixture>) => void> = {
+  symbol: f => { f.meta.symbol = 'ETH-USD'; },
+  currency: f => { f.meta.currency = 'EUR'; },
+  instrument: f => { f.meta.instrumentType = 'ETF'; },
+  interval: f => { f.meta.dataGranularity = '1h'; },
+  offset: f => { f.meta.gmtoffset = 3600; },
+  timezone: f => { f.meta.exchangeTimezoneName = 'America/Chicago'; },
+  multiple: f => f.raw.chart.result.push(f.raw.chart.result[0]),
+  alignment: f => f.close.pop(),
+  duplicate: f => { f.timestamp[2] = end; },
+  duplicateLater: f => { f.timestamp[2] = cutoff; },
+  timestamp: f => { f.timestamp[1]++; },
+  milliseconds: f => { f.timestamp[1] *= 1000; },
+  future: f => { f.timestamp[0] += day; },
+  null: f => { f.close[1] = null; },
+  zero: f => { f.close[1] = 0; },
+  negative: f => { f.close[1] = -1; },
+  string: f => { f.close[1] = '1'; },
+  infinite: f => { f.close[1] = Infinity; },
+  returnOverflow: f => { f.close[2] = Number.MIN_VALUE; },
+  varianceOverflow: f => { f.close[1] = 1e200; },
+};
+for (const [name, mutate] of Object.entries(defects)) {
+  it('blocks all ETF candidates on BTC defect ' + name, () => {
+    const f = fixture();
+    mutate(f);
+    const { btc, plan } = studyBtcRecovery(input, f.raw, cutoff);
+    assert.equal(btc.state, 'invalid');
+    assert.equal(plan.reason, 'non_etf_blocker');
+    assert.equal(plan.attempts, 0);
+  });
+}
+it('rejects shallow or ambiguous records and retains panel checks', () => {
+  assert.equal(inspectBtc(fixture([], 399).raw, target, cutoff).reason, 'depth');
+  assert.equal(studyBtcRecovery(input, null, cutoff).plan.attempts, 0);
+  const f = fixture();
+  f.close.fill(1);
+  assert.deepEqual(inspectBtc(f.raw, target, cutoff).warnings, ['zero_volatility']);
+  assert.equal(studyBtcRecovery(change('BTC-USD', { vintage: 'other' }), f.raw, cutoff).plan.reason,
+    'invalid_evidence');
 });

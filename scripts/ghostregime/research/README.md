@@ -242,3 +242,20 @@ missing-date verification, price-basis, pair, panel and model comparisons.
 ```powershell
 node --import tsx lib/ghostregime/__tests__/recoveryPlan.test.ts
 ```
+
+### GR2-5A · Bitcoin input integrity
+
+Use studyBtcRecovery with one synthetic Yahoo chart, the panel for the same
+vintage and an explicit UTC evaluation time in epoch seconds. The fixture
+contract assumes daily UTC start labels and a completed US session's UTC
+day. It cannot authenticate origin, vintage or the provider's actual cutoff.
+Every row must have a unique valid midnight label and positive finite close.
+Later labels up to the evaluation time are excluded before counting.
+A null is invalid. A genuinely absent date is distinct from a malformed row.
+
+Require 400 eligible days, the latest 252 consecutive calendar days including
+weekends, finite momentum returns and finite volatility derived from the last
+63 daily changes. Older omissions and zero volatility produce warnings.
+The wrapper replaces the supplied BTC state for simulation only. Other lanes
+remain caller assertions. No recovery, source switching or publication.
+Run the recoveryPlan test with node --import tsx from the repository root.
