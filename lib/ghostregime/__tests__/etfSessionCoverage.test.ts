@@ -29,6 +29,7 @@ function providers(t: TestContext, csvDays: string[], yahooDays: string[]) {
     }
     if (!host.includes('yahoo')) throw new Error('unexpected host');
     return Response.json({ chart: { result: [{
+      meta: { symbol: new URL(String(input)).pathname.split('/').pop() },
       timestamp: yahooDays.map(day => Date.parse(day + 'T15:00Z') / 1000),
       indicators: { quote: [{ close: yahooDays.map(() => 10) }] },
     }] } });
