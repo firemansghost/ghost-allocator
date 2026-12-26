@@ -23,8 +23,8 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
 ### Automatic Execution
 
 **Schedule**: dual cron Tuesday–Saturday UTC (same workflow / same `refresh=scheduled` path; not a second writer).
-- **Primary**: `30 3 * * 2-6` → **03:30 UTC** Tue–Sat ≈ Mon–Fri **21:30 CST / 22:30 CDT** (evening after US equity close, including Friday’s session)
-- **Morning recovery**: `30 12 * * 2-6` → **12:30 UTC** Tue–Sat ≈ **06:30 CST / 07:30 CDT** same morning (retry window after overnight provider incompleteness, especially BTC/Yahoo target-key gaps)
+- The **pilot primary** runs Tuesday–Saturday at **10:30 UTC** (04:30 CST / 05:30 CDT) under `30 10 * * 2-6`. Saturday covers the Friday session.
+- **Recovery** stays at **12:30 UTC** (06:30 CST / 07:30 CDT) under `30 12 * * 2-6`. Both slots use the same calendar and publication checks.
 - **Workflow**: `.github/workflows/ghostregime-daily.yml`
 - **Session policy**: Eligibility is the latest **completed** US core equity session (XNYS calendar: weekends/holidays/exceptional closures excluded, early closes recognized) after conservative multi-provider finalization: `max(official close + 180 minutes, 00:00 UTC on sessionDate+1)`. Both slots resolve the same eligible session until the next session finalizes. The UTC-day bound covers BTC/Yahoo date-key completion risk when equity+180 falls before end of the UTC calendar day (common in daylight time). Calendar age (`max_age_days = 4` on `/health`) is diagnostic only and does **not** decide whether a new session is processed. Dual-cron does **not** backfill skipped intermediate sessions.
 - **Already current**: If the primary run already published the eligible tip, morning recovery should take the scheduled **no-fetch** path (`scheduled_served_persisted_no_fetch`) and still run publication verification — not a second compute.
@@ -35,12 +35,25 @@ If the seed is missing or empty, `/api/ghostregime/today`, `/explain`, and `/his
   3. **Bounded public verification** checks the persisted row's date, engine version, build commit and computation timestamp against `/today` and `/health`. Once both match, it requests `/api/ghostregime/history` with `startDate` and `endDate` set to that date. Exactly one matching row must be present, including on no-fetch runs. An empty list retries all three reads within the original 120 seconds, including requests, body reads and sleeps. Duplicate, stale, malformed or conflicting rows fail immediately. The verifier never repeats the authenticated refresh.
   4. (Optional) Send Slack notification on failure, including verification and configuration failures (selected fields only)
 
+#### GR2-4K.1 scheduling pilot
+
+The pilot tests whether a later first attempt gets complete data sooner than waiting for recovery. The December 8–21 baseline had 0/10 primary publications and 9/10 verified by 08:00 America/Chicago. The baseline verifier checked today and health. The pilot also requires matching history, so report verification failures separately from input gaps.
+
+- At activation, reconcile the independent monitor’s expected slots with the approved schedule. Keep the 08:00 Central audit time. Restore its slot expectations on rollback.
+- Start with the first full pair after activation. Avoid switching schedules between the old primary and recovery. Track ten consecutive distinct eligible market sessions, including missed runs and failed pairs. Record holiday repeats and manual interventions separately. Neither can rescue a missed deadline.
+- For each target record both run IDs, actual start and finish times, missing symbols, provider usage, outcome and verification result. Count a primary publication only when that slot newly publishes and verifies the target. Count each session once by the 08:00 Central deadline. A no-fetch check can confirm an existing publication without earning another publication.
+- Compare primary successes against 0/10 and timely coverage against 9/10. Seek more primary successes with at least 9/10 timely sessions. Report unresolved evidence explicitly. Inspect ETF and Bitcoin availability separately.
+- Escalate wrong sessions, conflicting identities, unconfirmed writes or unexpected provider use immediately. Preserve evidence and avoid automatic repairs. Review after ten sessions. The cron continues until changed. For an approved rollback, restore only the primary to `30 3 * * 2-6` and update this runbook, retaining recovery and verification.
+
 **Scheduled refresh outcomes (M4):** Only supported attempt/outcome combinations may verify successfully: scheduled `scheduled_served_persisted_no_fetch` / `scheduled_recomputed_and_persisted` / `computed_and_persisted`, and manual force `computed_and_persisted`. Unsupported, missing, stale, error, or unpersisted outcomes fail closed.
 
 **Publication verification classification matrix (endpoint observations vs expected):**
 | Observation | Behavior |
 |---|---|
-| Both endpoints match expected persisted identity | Success |
+| Today and health match | Check the target session in history |
+| Exactly one matching history row after both checks | Success |
+| Empty history for target | Retry all reads within the shared deadline |
+| Duplicate, stale or conflicting history | Immediate failure |
 | Both show older snapshots | Retry until deadline |
 | One expected / one older | Retry until deadline |
 | Different older dates | Retry until deadline |
