@@ -1,6 +1,7 @@
 import type { MarketDataPoint } from './types';
 import { isIsoCalendarDate } from './usEquityCalendar';
 import { inspectCalculationWindows } from './windowIntegrity';
+import { expectedVixWindow } from './vixCalendar';
 
 const event = 'ghostregime_window_shadow_v1';
 const maxRows = 10000;
@@ -25,8 +26,8 @@ export function recordWindowShadow(rows: MarketDataPoint[], target: string, writ
       if (rows.length > maxRows) {
         receipt = { ...common, status: 'skipped_size' };
       } else {
-        // No independently verified VIX calendar in runtime. Preserve the review warning.
-        const report = inspectCalculationWindows(rows, target);
+        // Calendar gaps affect this receipt only. Unsupported windows remain advisory.
+        const report = inspectCalculationWindows(rows, target, expectedVixWindow(target));
         receipt = { ...common, status: report.status, errors: summarize(report.errors),
           warnings: summarize(report.warnings) };
       }

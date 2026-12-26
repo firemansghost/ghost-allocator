@@ -562,8 +562,8 @@ PDBC, and align all three ratio pairs. No retries or provider changes.
 - Either failure preserves the saved snapshot and skips all writes.
   Without a prior snapshot the engine reports `GHOSTREGIME_NOT_READY`.
   A persistent missing session can prevent publication across multiple runs.
-- Older gaps with sufficient depth, zero volatility and the lack of an
-  independent VIX calendar remain advisory. A pass cannot certify VIX
+- Older gaps with sufficient depth, zero volatility and unverified VIX
+  continuity remain advisory in enforcement. Only shadow uses the spot calendar. A pass cannot certify VIX
   continuity. Review those limits before activation. To disable, remove
   the enforcement setting on the next approved deployment.
 
@@ -587,8 +587,9 @@ Missing logs are unknown. Do not rerun a refresh to obtain a receipt.
 - `blocked` reports an input rejection under the diagnostic rules. Investigate
   these first when writes completed. Existing baseline input rejections can
   also yield this status. Compare the scheduled workflow and stored target.
-- `review` reports unresolved checks. Runtime has no independent VIX session
-  list, so even otherwise valid panels report `VIX:vix_calendar_unverified`.
+- `review` reports unresolved checks. A missing expected calendar can
+  produce `VIX:vix_calendar_unverified`. A covered spot date mismatch
+  produces `VIX:vix_window` under `blocked` after baseline checks pass.
   Check for additional warnings such as older gaps and zero volatility.
 - `clean` means no diagnostic finding. It never grants permission to publish.
 - `inspection_error` and `skipped_size` (over 10,000 rows) are unknowns.
@@ -598,3 +599,44 @@ Missing logs are unknown. Do not rerun a refresh to obtain a receipt.
 The current scheduled validator remains authoritative. No evidence is
 collected while the flag is off. Review reports across completed sessions
 before proposing any publication rule change.
+
+### GR2-5G · Spot VIX shadow proposal
+
+Keep both switches unset. Only the observer passes the expected spot dates
+to the inspector. A shadow rejection cannot stop writes. A valid equity
+target remains mandatory. Never schedule an extra run for a VIX-only day.
+
+The bounded hypothesis in `vixCalendar.ts` covers 2023–2027 weekdays
+except observed New Year, Good Friday and Christmas. Domestic holiday
+morning sessions and early closes count. January 9, 2025 had a special
+morning session. Review C1 notices for exceptional closures before each
+year and whenever hours change. The 2027 schedule is prospective. An
+unsupported date, closed target or short calendar cannot yield a verified
+window. No borrowing later labels, filling gaps or inferring release time.
+
+Sources reviewed December 25, 2026
+
+- [Cboe spot index holiday policy](https://cdn.cboe.com/resources/release_notes/2021/Schedule-Update-CSMI-Extended-Dissemination-Schedule.pdf)
+- [C1 hours and 2027 holiday schedule](https://www.cboe.com/about/hours/us-options/)
+- [January 9 special hours](https://cdn.cboe.com/resources/schedule_update/2025/Cboe-to-Observe-National-Day-of-Mourning-on-Thursday-January-9-2025.pdf)
+- [FRED VIXCLS](https://fred.stlouisfed.org/data/VIXCLS) for 2023 date coverage
+- [Cboe historical spot series](https://www.cboe.com/tradable-products/vix/vix-historical-data) for 2024 through December 24, 2026
+
+Proposed pilot, subject to separate approval after merge
+
+1. Confirm enforcement is unset. Enable only shadow in a separately approved
+   deployment. Verify build identity. Use existing scheduled attempts only.
+2. Observe at least 20 distinct eligible targets including a C1 holiday
+   morning in a lookback and a month boundary. Record target, slot, build,
+   sanitized status and counts, write outcome, and public row agreement.
+   Track attempts separately from targets. No panel or log means unknown.
+3. Require 20 independently reconciled VIX windows with target coverage,
+   no unexplained discrepancies and no change in writes, calls or latency
+   sufficient to disrupt scheduling. A baseline rejection can mask VIX
+   checks. Exclude these attempts from the 20. Investigate a missing target
+   separately from a historical gap. Compare later scheduled evidence only.
+4. Stop on unexpected side effects, sensitive logging or inconsistent
+   outcomes. Remove the shadow opt-in through an approved deployment and
+   verify the prior behavior. Never auto-enable enforcement. A persistent
+   gap can affect 20 subsequent spot windows. Require separate review of
+   availability, staleness tolerance and recovery before any enforcement PR.
