@@ -47,6 +47,7 @@ function spyYahooFixture(symbol: string, rows: Array<{ ts: number; close: number
     chart: {
       result: [
         {
+          meta: { symbol },
           timestamp: rows.map((r) => r.ts),
           indicators: { quote: [{ close: rows.map((r) => r.close) }] },
         },

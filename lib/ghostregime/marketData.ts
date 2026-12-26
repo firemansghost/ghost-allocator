@@ -116,6 +116,8 @@ function buildStooqCsvUrl(
 
 export type StooqFetchOutcome =
   | 'csv_ok'
+  | 'after_target_only'
+  | 'invalid_etf_observation'
   | 'stooq_apikey_gate'
   | 'stooq_browser_challenge'
   | 'non_csv_unexpected'
@@ -153,6 +155,10 @@ function emptyStooqDebug(
 export function formatStooqFailureHint(debug: StooqFetchDebug): string {
   const p = debug.body_preview.replace(/\s+/g, ' ').trim().slice(0, 200);
   switch (debug.outcome) {
+    case 'after_target_only':
+      return 'Stooq observations are after the scheduled target.';
+    case 'invalid_etf_observation':
+      return 'Stooq ETF observation rejected. No fallback attempted.';
     case 'stooq_apikey_gate':
       return `Stooq returned API-key/captcha instructions instead of CSV. Set env STOOQ_API_KEY (see https://stooq.com/q/d/?s=spy.us&get_apikey). Preview: ${p}`;
     case 'stooq_browser_challenge':
@@ -184,7 +190,8 @@ async function fetchStooqData(
   symbol: string,
   stooqId: string,
   startDate: Date,
-  endDate: Date
+  endDate: Date,
+  scheduledTarget?: string
 ): Promise<{ data: MarketDataPoint[]; resolvedId: string; debug: StooqFetchDebug }> {
   const startStr = startDate.toISOString().split('T')[0].replace(/-/g, '');
   const endStr = endDate.toISOString().split('T')[0].replace(/-/g, '');
@@ -257,19 +264,30 @@ async function fetchStooqData(
     }
 
     const data: MarketDataPoint[] = [];
-
+    const etf = isMarketstackEtfFallbackSymbol(symbol);
+    let excludedLater = false;
+    const width = firstLine.split(',').length;
     for (let i = 1; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
       const parts = lines[i].split(',');
-      // OHLC daily: 5 cols without Volume, 6 with Volume (close is index 4)
-      if (parts.length < 5) continue;
-
-      const dateStr = parts[0];
-      const close = parseFloat(parts[4]);
-
-      if (isNaN(close)) continue;
-
-      const date = new Date(dateStr);
-      data.push({ symbol, date, close });
+      const dateStr = parts[0].trim();
+      if (etf && scheduledTarget && parts.length === width &&
+          isIsoCalendarDate(dateStr) && dateStr > scheduledTarget) {
+        excludedLater = true;
+        continue;
+      }
+      const token = parts[4]?.trim() ?? '';
+      const close = etf ? Number(token) : parseFloat(token);
+      // Never drop a malformed peer of a valid session or reclassify it as an outage.
+      if (etf && (parts.length !== width || !isIsoCalendarDate(dateStr) ||
+          !/^\d+(?:\.\d+)?$/.test(token) || !isValidRequiredPrice(close))) {
+        return {
+          data: [], resolvedId: stooqId,
+          debug: emptyStooqDebug(displayUrl, response.status, contentType, '', 'invalid_etf_observation'),
+        };
+      }
+      if (parts.length < 5 || isNaN(close)) continue;
+      data.push({ symbol, date: new Date(dateStr), close });
     }
 
     const sorted = chronologicalReturns(data);
@@ -277,7 +295,9 @@ async function fetchStooqData(
       return {
         data: [],
         resolvedId: stooqId,
-        debug: emptyStooqDebug(displayUrl, response.status, contentType, preview, 'zero_parsed_rows'),
+        debug: excludedLater
+          ? emptyStooqDebug(displayUrl, response.status, contentType, '', 'after_target_only')
+          : emptyStooqDebug(displayUrl, response.status, contentType, preview, 'zero_parsed_rows'),
       };
     }
 
@@ -746,6 +766,7 @@ export interface ProviderDiagnostics {
       outcome: string;
       body_preview?: string;
       rows_parsed?: number;
+      omitted_null_day?: string;
     }
   >;
   /** Marketstack EOD probe when emergency fallback ran (or failed) */
@@ -867,10 +888,17 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
             this.diagnostics.errors[symbol] = btc.error;
           }
         } else {
-          const result = await fetchStooqData(symbol, stooqId, startDate, endDate);
+          const result = await fetchStooqData(symbol, stooqId, startDate, endDate, scheduledTarget);
           if (result.debug.outcome !== 'csv_ok') {
             if (!this.diagnostics.stooq_probe) this.diagnostics.stooq_probe = {};
             this.diagnostics.stooq_probe[symbol] = result.debug;
+            if (result.debug.outcome === 'invalid_etf_observation' || result.debug.outcome === 'after_target_only') {
+              this.diagnostics.resolvedIds[symbol] = result.resolvedId;
+              this.diagnostics.errors[symbol] = formatStooqFailureHint(result.debug);
+              this.diagnostics.feed_routing ??= {};
+              this.diagnostics.feed_routing[symbol] = `Stooq (${result.debug.outcome})`;
+              continue;
+            }
           }
 
           const stooqUsable = result.debug.outcome === 'csv_ok' && result.data.length > 0;
@@ -883,7 +911,7 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
             this.diagnostics.feed_routing ??= {};
             const stooqPart = `Stooq (${result.debug.outcome})`;
 
-            const yahoo = await fetchYahooChart(symbol, symbol, startDate, endDate);
+            const yahoo = await fetchYahooChart(symbol, symbol, startDate, endDate, scheduledTarget);
             this.diagnostics.yahoo_probe ??= {};
             this.diagnostics.yahoo_probe[symbol] = {
               request_url_display: yahoo.debug.request_url_display,
@@ -891,7 +919,14 @@ export class DefaultMarketDataProvider implements MarketDataProvider {
               outcome: yahoo.debug.outcome,
               body_preview: yahoo.debug.body_preview,
               rows_parsed: yahoo.debug.rows_parsed,
+              omitted_null_day: yahoo.debug.omitted_null_day,
             };
+            if (yahoo.debug.outcome === 'invalid_etf_observation' || yahoo.debug.outcome === 'after_target_only') {
+              this.diagnostics.resolvedIds[symbol] = `yahoo:${symbol}`;
+              this.diagnostics.errors[symbol] = formatYahooFailureHint(yahoo.debug);
+              this.diagnostics.feed_routing[symbol] = `${stooqPart} → Yahoo (${yahoo.debug.outcome})`;
+              continue;
+            }
 
             const yahooUsable = yahoo.debug.outcome === 'chart_ok' && yahoo.data.length > 0;
             if (yahooUsable) {

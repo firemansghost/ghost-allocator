@@ -307,6 +307,38 @@ Publication verification is separate from freshness WARN. A WARN age with a matc
 - Check the VIX provider diagnostic for `CBOE VIX invalid structure`, `CBOE VIX invalid date` or `CBOE VIX invalid close`. Valid duplicates stay visible to session validation. Parsing does not establish historical session completeness.
 - **Network timeout**: Retry usually works
 
+**ETF observation integrity**
+
+For SPY, GLD, EEM, HYG, IEF, TIP, TLT and UUP, check provider diagnostics for
+`invalid_etf_observation`. A malformed observation rejects that symbol's batch
+and stops further fallback for that symbol. Other symbols continue. Preserve
+the failed result for diagnosis. Do not infer a provider outage from it.
+
+- Stooq accepts the recognized daily CSV header with or without Volume. Require
+  matching row width, a real YYYY-MM-DD date and a finite positive decimal close.
+- Every nonempty Yahoo ETF response must have one result, one quote series,
+  no chart error and an exact match between meta.symbol and the requested ticker.
+  Reject ambiguous or missing identity before filtering dates. Do not escalate
+  such a rejection to a paid source. Empty results retain the outage path.
+- Yahoo requires aligned timestamp and close arrays, positive integer epoch
+  seconds and finite positive numeric closes within the requested interval.
+  Scheduled Yahoo requests may omit one explicit null only for a matching
+  ticker on a unique trading date before a complete active window (252
+  equity sessions for SPY and GLD, 63 for the other six). SPY and GLD must
+  retain at least 400 distinct valid sessions. Reject duplicates, off-calendar
+  dates, unavailable calendars and multiple in-range nulls on this path.
+  Inspect `yahoo_probe[symbol].omitted_null_day`. No price is filled and
+  the first return across the gap is left undefined. Unscheduled requests
+  remain strict. Missing timestamps without a null are a separate window
+  integrity issue.
+- For scheduled requests, exclude proven later UTC dates before checking
+  their closes. Require valid row structure and date identity first. A series
+  containing only later dates stops with `after_target_only` and cannot
+  initiate another fallback. Other invalid prices still fail closed.
+- Valid duplicates remain visible to session validation. Transport and empty
+  response handling retain their existing fallback rules. This check alone
+  cannot establish calendar completeness or confirm the price basis.
+
 **Stooq**:
 - **API key required**: Plaintext body starting with “Get your apikey” means CSV was not returned — configure `STOOQ_API_KEY`.
 - **Browser / JS challenge**: HTML bodies mentioning JavaScript or browser verification are classified as `stooq_browser_challenge`. For **BTC-USD**, Yahoo is primary. For **core ETFs**, Yahoo chart fallback runs automatically after Stooq failure.
