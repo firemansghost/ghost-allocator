@@ -31,7 +31,8 @@ function checkReturns(rows: MarketDataPoint[], symbol: string, errors: Finding[]
 
 /** Optional VIX dates must come from an independent calendar, oldest first. */
 export function inspectCalculationWindows(marketData: MarketDataPoint[], target: string,
-  vixSessions?: readonly string[]) {
+  vixSessions?: readonly string[],
+  onVixComparison?: (observed: readonly string[]) => void) {
   const errors: Finding[] = [];
   const warnings: Finding[] = [];
   const result = () => ({ target, status: errors.length ? 'blocked' as const :
@@ -69,6 +70,9 @@ export function inspectCalculationWindows(marketData: MarketDataPoint[], target:
         !isIsoCalendarDate(d) || (i > 0 && d <= vixSessions[i - 1]) || d !== keys[keys.length - TR_21 + i])) {
         errors.push({ symbol, reason: 'vix_window' });
       }
+      // Only shadow requests a copy of the actual keys compared. Early exits
+      // and an absent reference calendar never signal completion.
+      if (vixSessions) onVixComparison?.(keys.slice(-TR_21));
       continue;
     }
     const driver = TARGET_SESSION_VAMS_SYMBOLS.some(s => s === symbol);
