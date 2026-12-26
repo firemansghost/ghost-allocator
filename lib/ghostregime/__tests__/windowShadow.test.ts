@@ -9,7 +9,8 @@ const target = '2026-12-18';
 function fixture() {
   const days = Array.from({ length: 610 }, (_, i) => addCalendarDaysIso(target, i - 609));
   return TARGET_SESSION_MANDATORY_SYMBOLS.flatMap(symbol =>
-    days.filter(d => symbol === 'BTC-USD' || isUsEquityTradingSession(d)).slice(-401)
+    days.filter(d => symbol === 'BTC-USD' || isUsEquityTradingSession(d) ||
+      (symbol === 'VIX' && d === '2026-11-26')).slice(-401)
       .map((d, i) => ({ symbol, date: new Date(d), close: 100 + i, returns: i ? 1 / (99 + i) : 0 })));
 }
 
@@ -33,7 +34,7 @@ it('requires explicit opt-in, does not inspect disabled panels and never logs in
   assert.equal(sink.mock.callCount(), 0);
 });
 
-it('reports unresolved calendar evidence and counted findings without mutating or logging input', t => {
+it('reports holiday-aware VIX coverage and counted findings without mutating or logging input', t => {
   const logs: string[] = [];
   t.mock.method(console, 'info', (msg: string) => logs.push(msg));
   const fetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected request'); });
@@ -43,7 +44,7 @@ it('reports unresolved calendar evidence and counted findings without mutating o
   assert.deepEqual(rows, before);
   assert.deepEqual(JSON.parse(logs[0]), {
     event: 'ghostregime_window_shadow_v1', target, writesCompleted: true,
-    status: 'review', errors: {}, warnings: { 'VIX:vix_calendar_unverified': 1 },
+    status: 'clean', errors: {}, warnings: {},
   });
   const bad = rows.filter(r => r.symbol !== 'HYG' || !r.date.toISOString().startsWith('2026-12-15'));
   withFlag('true', () => recordWindowShadow(bad, target, true));
@@ -64,4 +65,31 @@ it('isolates inspection exceptions, excessive size and log failures', t => {
   });
   assert.deepEqual(logs.map(line => JSON.parse(line).status), ['inspection_error', 'skipped_size']);
   assert.ok(!logs.join('').includes('sensitive'));
+});
+
+it('flags a missing Thanksgiving label only in shadow, even with a later bar', t => {
+  const logs: string[] = [];
+  t.mock.method(console, 'info', (msg: string) => logs.push(msg));
+  const rows = fixture().filter(r => r.symbol !== 'VIX' || !r.date.toISOString().startsWith('2026-11-26'));
+  rows.push({ ...rows.find(r => r.symbol === 'VIX')!, date: new Date('2026-12-21T00:00Z') });
+  withFlag('true', () => recordWindowShadow(rows, target, true));
+  assert.deepEqual(JSON.parse(logs[0]), {
+    event: 'ghostregime_window_shadow_v1', target, writesCompleted: true,
+    status: 'blocked', errors: { 'VIX:vix_window': 1 }, warnings: {},
+  });
+});
+
+it('keeps delayed targets distinct from historical gaps and accepts later delivery', t => {
+  const logs: string[] = [];
+  t.mock.method(console, 'info', (msg: string) => logs.push(msg));
+  const rows = fixture();
+  const late = rows.filter(r => r.symbol !== 'VIX' || !r.date.toISOString().startsWith(target));
+  withFlag('true', () => {
+    recordWindowShadow(late, target, false);
+    recordWindowShadow(rows, target, true);
+  });
+  const [before, after] = logs.map(line => JSON.parse(line));
+  assert.deepEqual(before.errors, { 'VIX:missing_session_observation': 1 });
+  assert.equal(before.writesCompleted, false);
+  assert.equal(after.status, 'clean');
 });
