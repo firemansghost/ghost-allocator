@@ -3,6 +3,7 @@
  * Main orchestration for replay and computed modes
  */
 
+import { scheduledWindowFailure } from './windowIntegrity';
 import { recordWindowShadow } from './windowShadow';
 import { formatISO, parseISO, isBefore } from 'date-fns';
 import type {
@@ -780,8 +781,11 @@ export async function getGhostRegimeToday(
         latestPersistedDate: latest?.date ?? null,
         allowSameDateRecovery: scheduledAllowSameDateRecovery,
       });
-      if (!targetCheck.ok) {
-        const staleReason =
+      const windowFailure = targetCheck.ok
+        ? scheduledWindowFailure(marketData, scheduledTargetSession)
+        : null;
+      if (!targetCheck.ok || windowFailure) {
+        const staleReason = windowFailure?.reason ?? (
           targetCheck.reason === 'missing_session_observation' ||
           targetCheck.reason === 'future_or_mismatched_candidate' ||
           targetCheck.reason === 'ambiguous_session_observation' ||
@@ -796,7 +800,8 @@ export async function getGhostRegimeToday(
                 ? 'TARGET_SESSION_ALREADY_PERSISTED'
                 : targetCheck.reason === 'asof_regression'
                   ? 'ASOF_REGRESSION'
-                  : 'TARGET_SESSION_INCOMPLETE';
+                  : 'TARGET_SESSION_INCOMPLETE'
+        );
         if (latest) {
           return attachServeMetadata(
             {
@@ -827,7 +832,7 @@ export async function getGhostRegimeToday(
               stale_detail: [
                 `target_session=${scheduledTargetSession}`,
                 `candidate_asof=${targetCheck.candidateAsofDate ?? 'null'}`,
-                targetCheck.detail,
+                windowFailure?.detail ?? targetCheck.detail,
               ]
                 .filter(Boolean)
                 .join('; '),
@@ -851,6 +856,7 @@ export async function getGhostRegimeToday(
         notReadyError.diagnostics = {
           asof_date_attempted: scheduledTargetSession,
           missing_core_symbols: targetCheck.missingSymbols,
+          ...(windowFailure && { stale_detail: windowFailure.detail }),
           core_symbol_status: diagnostics.status,
           stale_reason: staleReason,
           ...buildStaleObservationPayload(
