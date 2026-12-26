@@ -83,6 +83,10 @@ For **core US ETF symbols** (SPY, GLD, EEM, HYG, IEF, TIP, TLT, UUP), the durabl
    - `MARKETSTACK_ACCESS_KEY` — Marketstack dashboard access key (do not commit)
    - `ALLOW_MARKETSTACK_FALLBACK=true` — explicit opt-in to spend paid quota (**temporary only** — unset once Yahoo fallback is verified in Production)
 
+**Scheduled ETF coverage.** The engine passes the eligible session to the router for the eight ETFs above. A nonempty Stooq series missing that UTC date gets one Yahoo attempt. Use a single series, never patch individual closes or borrow a later bar. Duplicate or invalid target observations remain visible to the publication guard. No extra paid eligibility arises from a date gap, even if the new Yahoo attempt fails. An incomplete Yahoo result after Stooq failure still blocks publication.
+
+Inspect `provider_diagnostics.feed_routing` and `errors` for `target_missing`, `target_duplicate` or `target_invalid`. A source ID identifies the series inspected. Row count, HTTP success and latest date alone cannot certify coverage. The existing engine checks still decide whether history is sufficient and safe to publish. Return only ETF observations through the scheduled UTC target, retaining invalid dates for rejection. Provider probe counts can include later rows. Calls without a scheduled target retain the previous routing.
+
 **M2 guard (fail-closed):** The presence of `MARKETSTACK_ACCESS_KEY` alone is **not** enough to trigger Marketstack calls. Fallback is also blocked during tests (`NODE_ENV=test`), Vercel Preview (`VERCEL_ENV=preview`), and Next.js production builds (`NEXT_PHASE=phase-production-build`). Optional kill switch: `DISABLE_MARKETSTACK_FALLBACK=true`.
 
 **ALLOW is not permanent.** After deploying Yahoo ETF fallback, verify scheduled refresh succeeds with `resolvedIds` showing `yahoo:*` (not `marketstack:*`), then **unset `ALLOW_MARKETSTACK_FALLBACK`** on Vercel Production and redeploy. Enable ALLOW only for an approved paid recovery when **both** Stooq and Yahoo fail.

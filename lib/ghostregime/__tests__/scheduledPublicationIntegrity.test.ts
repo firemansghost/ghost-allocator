@@ -18,6 +18,7 @@ import { join } from 'path';
 import type { GhostRegimeRow, MarketDataPoint } from '../types';
 import { MARKET_SYMBOLS, MODEL_VERSION } from '../config';
 import { TARGET_SESSION_MANDATORY_SYMBOLS, marketPointDateKey } from '../targetSession';
+import { MARKETSTACK_ETF_FALLBACK_SYMBOLS } from '../marketstackEod';
 import { defaultMarketDataProvider } from '../marketData';
 
 const GHOSTREGIME_DIR = '.ghostregime';
@@ -337,9 +338,31 @@ describe('scheduled publication integrity (engine)', () => {
     }
   });
 
+  it('preserves the prior snapshot when 412 ETF rows include tomorrow but omit the target', async () => {
+    const etfs = [...MARKETSTACK_ETF_FALLBACK_SYMBOLS];
+    const md = fullMandatoryAt(TARGET, 412).filter(r =>
+      !etfs.includes(r.symbol) || marketPointDateKey(r.date) !== TARGET);
+    for (const symbol of etfs) md.push(point(symbol, '2026-06-16T14:30:00Z', 101));
+    defaultMarketDataProvider.getHistoricalPrices = async () => md;
+    const { getGhostRegimeToday } = await import('../engine');
+    const beforeLatest = readFileSync(LATEST_PATH);
+    const row = await withFrozenNow(new Date('2026-06-16T15:36:00Z'), () =>
+      getGhostRegimeToday(false, false, true)
+    );
+    assert.equal(row.stale_reason, 'TARGET_SESSION_INCOMPLETE');
+    assert.deepEqual(row.missing_core_symbols, etfs.sort());
+    assert.equal(row.serve_metadata?.persisted_snapshot_preserved, true);
+    assert.ok(readFileSync(LATEST_PATH).equals(beforeLatest));
+    assert.equal(readHistory().length, 0);
+  });
+
   it('complete mixed-timestamp data publishes target once with matching latest/history', async () => {
     const md = fullMandatoryAt(TARGET, 420, 'T00:00:00.000Z');
-    defaultMarketDataProvider.getHistoricalPrices = (async () => md) as typeof defaultMarketDataProvider.getHistoricalPrices;
+    let requestedTarget: string | undefined;
+    defaultMarketDataProvider.getHistoricalPrices = async (_symbols, _start, _end, session) => {
+      requestedTarget = session;
+      return md;
+    };
 
     const { getGhostRegimeToday } = await import('../engine');
     const row = await withFrozenNow(RUN_AFTER_MONDAY, () =>
@@ -347,6 +370,7 @@ describe('scheduled publication integrity (engine)', () => {
     );
 
     assert.strictEqual(row.serve_metadata?.refresh_outcome, 'scheduled_recomputed_and_persisted');
+    assert.strictEqual(requestedTarget, TARGET);
     assert.strictEqual(row.date, TARGET);
     assert.strictEqual(row.run_date_utc, '2026-06-16');
     assert.strictEqual(row.serve_metadata?.run_date_utc, '2026-06-16');
