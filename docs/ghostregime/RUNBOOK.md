@@ -640,3 +640,34 @@ Proposed pilot, subject to separate approval after merge
    verify the prior behavior. Never auto-enable enforcement. A persistent
    gap can affect 20 subsequent spot windows. Require separate review of
    availability, staleness tolerance and recovery before any enforcement PR.
+
+### GR2-5I · Shadow receipt collection (proposed, disabled)
+
+The search token remains `ghostregime_window_shadow_v1`. Require numeric
+`schemaVersion: 2` and `calendarRevision: spot-vix-2023-2027-r1` for this
+pilot. Never infer a successful VIX check from older receipts or an empty
+error map. The panel status and the VIX comparison are separate.
+
+| vix.state | Evidence | Treatment |
+| --- | --- | --- |
+| completed | result is match or mismatch, dates are the actual final 21 UTC keys in the bounded panel | Compare all 21 to the independent reference. A mismatch needs review. |
+| skipped | reason is invalid_target, baseline_rejected or row_limit | No dates. Inspect the baseline or size limit. |
+| inconclusive | reason is calendar_unavailable, invalid_dates, no_comparison or inspection_error | No dates. Hold for investigation. |
+
+Only count a completed match after external reconciliation. Require 21
+strictly increasing real ISO dates ending at the target and check the
+revision. Never accept dates from the expected list as observed evidence.
+A completed VIX comparison can coexist with another symbol's rejection.
+Retain that exception. A missing event, malformed record, unsupported
+schema, truncation, failed sink or ambiguous request pairing is unknown.
+Do not replay the scheduled job. There is no new storage or logging path
+outside the explicitly enabled observer.
+
+Use only the approved production deployment and actual run interval.
+Correlate platform request metadata to the workflow attempt. Preserve
+separate retries and deduplicate by deployment, request and target.
+Different receipts for one identity are a conflict. Count unique targets,
+not executions. Retain only validated labels, findings, timestamps, IDs
+and verification outcomes in the approved private audit record. Never
+copy raw logs. Prove retrieval after the source record expires before
+relying on the collector. Keep both switches unset pending approval.

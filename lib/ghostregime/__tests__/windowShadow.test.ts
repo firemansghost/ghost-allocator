@@ -6,6 +6,11 @@ import { TARGET_SESSION_MANDATORY_SYMBOLS } from '../targetSession';
 import { addCalendarDaysIso, isUsEquityTradingSession } from '../usEquityCalendar';
 
 const target = '2026-12-18';
+const schema = { schemaVersion: 2, calendarRevision: 'spot-vix-2023-2027-r1' };
+function observed(rows: MarketDataPoint[]) {
+  return rows.filter(r => r.symbol === 'VIX').map(r => r.date.toISOString().slice(0, 10))
+    .filter(d => d <= target).sort().slice(-21);
+}
 function fixture() {
   const days = Array.from({ length: 610 }, (_, i) => addCalendarDaysIso(target, i - 609));
   return TARGET_SESSION_MANDATORY_SYMBOLS.flatMap(symbol =>
@@ -44,12 +49,14 @@ it('reports holiday-aware VIX coverage and counted findings without mutating or 
   assert.deepEqual(rows, before);
   assert.deepEqual(JSON.parse(logs[0]), {
     event: 'ghostregime_window_shadow_v1', target, writesCompleted: true,
-    status: 'clean', errors: {}, warnings: {},
+    ...schema, status: 'clean', errors: {}, warnings: {},
+    vix: { state: 'completed', result: 'match', dates: observed(rows) },
   });
   const bad = rows.filter(r => r.symbol !== 'HYG' || !r.date.toISOString().startsWith('2026-12-15'));
   withFlag('true', () => recordWindowShadow(bad, target, true));
   const report = JSON.parse(logs[1]);
   assert.equal(report.status, 'blocked');
+  assert.deepEqual(report.vix, { state: 'completed', result: 'match', dates: observed(rows) });
   assert.deepEqual(report.errors, { 'HYG:active_calendar': 1, 'HYG/IEF:pair_mismatch': 1 });
   assert.equal(logs.length, 2);
   assert.equal(fetch.mock.callCount(), 0);
@@ -64,6 +71,10 @@ it('isolates inspection exceptions, excessive size and log failures', t => {
     recordWindowShadow(new Array<MarketDataPoint>(10001), target, false);
   });
   assert.deepEqual(logs.map(line => JSON.parse(line).status), ['inspection_error', 'skipped_size']);
+  assert.deepEqual(logs.map(line => JSON.parse(line).vix), [
+    { state: 'inconclusive', reason: 'inspection_error' },
+    { state: 'skipped', reason: 'row_limit' },
+  ]);
   assert.ok(!logs.join('').includes('sensitive'));
 });
 
@@ -75,7 +86,8 @@ it('flags a missing Thanksgiving label only in shadow, even with a later bar', t
   withFlag('true', () => recordWindowShadow(rows, target, true));
   assert.deepEqual(JSON.parse(logs[0]), {
     event: 'ghostregime_window_shadow_v1', target, writesCompleted: true,
-    status: 'blocked', errors: { 'VIX:vix_window': 1 }, warnings: {},
+    ...schema, status: 'blocked', errors: { 'VIX:vix_window': 1 }, warnings: {},
+    vix: { state: 'completed', result: 'mismatch', dates: observed(rows) },
   });
 });
 
@@ -90,6 +102,54 @@ it('keeps delayed targets distinct from historical gaps and accepts later delive
   });
   const [before, after] = logs.map(line => JSON.parse(line));
   assert.deepEqual(before.errors, { 'VIX:missing_session_observation': 1 });
+  assert.deepEqual(before.vix, { state: 'skipped', reason: 'baseline_rejected' });
+  assert.equal(after.vix.state, 'completed');
   assert.equal(before.writesCompleted, false);
   assert.equal(after.status, 'clean');
+});
+
+it('does not infer a VIX match from silence after another symbol fails the baseline', t => {
+  const logs: string[] = [];
+  t.mock.method(console, 'info', (msg: string) => logs.push(msg));
+  const rows = fixture();
+  const duplicate = rows.find(r => r.symbol === 'VIX')!;
+  withFlag('true', () => {
+    recordWindowShadow(rows.filter(r => r.symbol !== 'SPY'), target, false);
+    recordWindowShadow([...rows, duplicate], target, false);
+    recordWindowShadow(rows, '2026-12-19', false);
+  });
+  assert.deepEqual(logs.map(s => JSON.parse(s).vix), [
+    { state: 'skipped', reason: 'baseline_rejected' },
+    { state: 'skipped', reason: 'baseline_rejected' },
+    { state: 'skipped', reason: 'invalid_target' },
+  ]);
+});
+
+it('uses only chronological date keys, resists untrusted fields and bounds output', t => {
+  const logs: string[] = [];
+  t.mock.method(console, 'info', (msg: string) => logs.push(msg));
+  const rows = fixture().reverse().map(row => ({ ...row, privateNote: 'never-export' }));
+  const dates = observed(rows);
+  withFlag('true', () => {
+    recordWindowShadow(rows, target, false);
+    recordWindowShadow(rows, ['2026-12-18'] as unknown as string, false);
+    recordWindowShadow(rows, target, 'never-export' as unknown as boolean);
+  });
+  assert.equal(logs.length, 1);
+  assert.ok(!logs[0].includes('never-export'));
+  assert.ok(Buffer.byteLength(logs[0]) < 1024);
+  const parsed = JSON.parse(logs[0]);
+  assert.equal(parsed.vix.dates.length, 21);
+  assert.deepEqual(parsed.vix.dates, dates);
+  assert.ok(dates.includes('2026-11-26'));
+});
+
+it('reports insufficient calendar coverage without exporting a partial window', t => {
+  const logs: string[] = [];
+  t.mock.method(console, 'info', (msg: string) => logs.push(msg));
+  const early = '2025-01-06';
+  const shift = Date.parse(target) - Date.parse(early);
+  const rows = fixture().map(r => ({ ...r, date: new Date(r.date.getTime() - shift) }));
+  withFlag('true', () => recordWindowShadow(rows, early, false));
+  assert.deepEqual(JSON.parse(logs[0]).vix, { state: 'inconclusive', reason: 'calendar_unavailable' });
 });
